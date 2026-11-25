@@ -1,6 +1,6 @@
 .{
     .name = .libwebgrep_corpus,
-    .version = "0.1.0",
+    .version = "0.10.3",
     .fingerprint = 0x066c11b74c9e2a71, // Changing this has security and trust implications.
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
