@@ -1,4 +1,4 @@
-//! Top-level Zig conformance and service-API test runner for `libwebgrep v0.10.1`.
+//! Top-level Zig conformance and service-API test runner for `libwebgrep v0.10.2`.
 //!
 //! Strictly imports `@import("libwebgrep")` (`src/root.zig`, public API only) and exercises
 //! all 7 domains against `corpus/fixtures/` (plus optional `corpus/generated/standard/`).

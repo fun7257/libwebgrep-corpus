@@ -1,6 +1,6 @@
 /**
  * @file cabi_suite.c
- * @brief Comprehensive C11 ABI Verification & FFI Throughput Harness for libwebgrep v0.10.1.
+ * @brief Comprehensive C11 ABI Verification & FFI Throughput Harness for libwebgrep v0.10.2.
  *
  * Strictly conforms to -std=c11 -Wall -Wextra -Werror (with _POSIX_C_SOURCE 200809L).
  * Links against libwebgrep.a, includes "webgrep.h", and exercises all 59 exported C ABI

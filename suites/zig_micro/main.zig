@@ -1,4 +1,4 @@
-//! Zig In-Process Microbenchmark Suite for `libwebgrep v0.10.1`.
+//! Zig In-Process Microbenchmark Suite for `libwebgrep v0.10.2`.
 //!
 //! Adopts BurntSushi `rebar` execution models (`compile`, `oneshot`, `prebuilt`, `grep`,
 //! `count-spans`, `count-captures`, `replace`) alongside engine-specific benchmarks:

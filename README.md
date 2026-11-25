@@ -1,6 +1,6 @@
 # libwebgrep-corpus
 
-**Standalone, scientifically rigorous test corpus, conformance suite, C11 ABI verifier, and warm/cold benchmark harness for [`libwebgrep v0.10.1`](../libwebgrep).**
+**Standalone, scientifically rigorous test corpus, conformance suite, C11 ABI verifier, and warm/cold benchmark harness for [`libwebgrep v0.10.2`](../libwebgrep).**
 
 `libwebgrep-corpus` is intentionally decoupled from the `libwebgrep` library repository as a sibling Zig package (`.path = "../libwebgrep"`). It verifies `libwebgrep` strictly across its three external integration contracts—**public Zig Service API (`@import("libwebgrep")`)**, **59-function zero-`libc` C11 ABI (`libwebgrep.a` + `include/webgrep.h`)**, and **end-to-end CLI parity & performance (`wg-cli` vs. `ripgrep 16.0.0`)**—without ever reaching into internal library modules.
 
@@ -9,7 +9,7 @@
 ## Core Design Principles
 
 1. **Zero Low-Entropy Synthetic Junk**: Every generated text corpus passes hard statistical quality gates (`gen/verify_corpus.py`): unigram Shannon entropy $H_1$, bigram conditional entropy $H_2$, `zstd -3` compressibility bounds, log-normal heavy-tailed line lengths (UTF-16/UTF-32-aware), Zipfian vocabulary skew, strict UTF-8 / legacy encoding round-trip verification, calibrated match densities, active `expected_counts.json` & archive integrity checks, query-catalog validation (`--check-queries`), bit-for-bit reproducibility checks (`--check-repro`), and cryptographic SHA-256 manifests (`schema_version: "1.1"`).
-2. **Hard Output-Parity Oracle**: Every CLI query in `suites/queries/standard_queries.json` (**83 queries**: **47** benchmark + **36** parity-only `"benchmark": false`) must achieve bit-for-bit parity (exit code, line count, byte count, and canonicalized SHA-256) between `wg-cli` and `ripgrep 16.0.0` before a single timed iteration executes; timed runs also verify exit-code stability on every warmup and measured iteration.
+2. **Hard Output-Parity Oracle**: Every CLI query in `suites/queries/standard_queries.json` (**88 queries**: **47** benchmark + **41** parity-only `"benchmark": false`) must achieve bit-for-bit parity (exit code, line count, byte count, and canonicalized SHA-256) between `wg-cli` and `ripgrep 16.0.0` before a single timed iteration executes; timed runs also verify exit-code stability on every warmup and measured iteration.
 3. **Explicit Page-Cache Isolation & ABBA Interleaving**: Native Linux helper `zig-out/bin/cache-ctl` (validated by `zig build test-cache-ctl`) provides `mincore(2)`-verified **warm** runs, rootless `POSIX_FADV_DONTNEED`-evicted **cold** runs, direct `execve` (zero `/bin/sh` overhead), CPU pinning (`sched_setaffinity`), `CLOCK_MONOTONIC_RAW` timing, and `wait4` `rusage` RSS + user/system CPU (`utime_ms`/`stime_ms`) accounting under ABBA interleaved scheduling with `.gitignore`/filter-aware byte accounting.
 4. **Complete 7-Domain Coverage**: Exercises single-literal SIMD (`Finder`, `memchr`, `two_way`), 4-tier multi-literal OR (`Multi`: `ByteSet`/`RarePair`/`Teddy`/`AhoCorasick`/`Mixed`), linear-time `Regex`/`RegexSet` + ReDoS immunity + `22/24` reachable `DiagnosticCode`s, all **17/17** encodings & binary/long-line/`null_data` boundaries, all **10/10** compression codecs + all **8/8** archive formats + Zip-Bomb/Zip-Slip/corrupt security guards, directory walk & intra-source parallel I/O, 8-way API equivalence, streaming/service APIs, multi-threaded stress, OOM fault injection, and all **59/59** C11 ABI functions (**17** sections).
 5. **100% Offline Reproducible by Default**: Tier 0 golden fixtures (**114 files**, **1.81 MiB**) are checked into git; Tier 1/2 corpora (`standard`: **645 files**, **97.84 MiB**, `GENERATOR_VERSION = 1.1.0`) are generated deterministically from seeded PRNGs in seconds; Tier 3 external real-world corpora (`scripts/fetch_real_corpora.py`) are strictly opt-in and never touch the network during normal builds.
@@ -27,7 +27,7 @@ libwebgrep-corpus/
 ├── docs/
 │   ├── METHODOLOGY.md             # Benchmark methodology, literature citations, cache isolation & statistical rigor
 │   ├── CORPUS_SPEC.md             # 4-tier corpus taxonomy, data-quality gates & schema 1.1 manifest spec
-│   └── SCENARIO_MATRIX.md         # Full 7-domain libwebgrep v0.10.1 verification matrix & upstream notes
+│   └── SCENARIO_MATRIX.md         # Full 7-domain libwebgrep v0.10.2 verification matrix & regression guards
 ├── gen/
 │   ├── lexicon.py                 # Seeded Zipfian vocabularies & domain token tables
 │   ├── fixtures_gen.py            # Deterministic Tier 0 golden edge, encoding, archive & security fixtures (114 files)
@@ -44,7 +44,7 @@ libwebgrep-corpus/
     ├── zig_conformance/           # @import("libwebgrep") 7-domain conformance, equivalence, MT & OOM suite (34 tests)
     ├── zig_micro/                 # ReleaseFast in-process microbenchmarks (61 benches, rebar models, adaptive --min-round-ms)
     ├── c_abi/                     # C11 (-Wall -Wextra -Werror) ABI verification (17 sections, 59/59 functions) & FFI benchmark
-    ├── queries/                   # Standardized rebar-style CLI query catalog (standard_queries.json: 83 queries)
+    ├── queries/                   # Standardized rebar-style CLI query catalog (standard_queries.json: 88 queries)
     └── cli_bench/                 # Native cache-ctl (C11) + ABBA warm/cold parity & benchmark runner (Python)
 ```
 
@@ -92,10 +92,10 @@ zig build bench-micro -Doptimize=ReleaseFast -Dteddy=avx2 -- --quick --min-round
 # 8. Build default tools (zig-out/bin/bench-micro and zig-out/bin/cache-ctl)
 zig build -Doptimize=ReleaseFast -Dteddy=avx2
 
-# 9. Run CLI output-parity oracle (83/83 queries) + ABBA warm/cold benchmarks (47 benchmark queries)
+# 9. Run CLI output-parity oracle (88/88 queries) + ABBA warm/cold benchmarks (47 benchmark queries)
 zig build bench-cli -- --parity-only
 zig build bench-cli -- --mode warm --rounds 5
-# Include the 36 parity-only queries in timed runs as well:
+# Include the 41 parity-only queries in timed runs as well:
 zig build bench-cli -- --mode warm --rounds 5 --include-parity-only
 # Warm + cold disk comparison with JSON and Markdown reports:
 zig build bench-cli -- --mode both --rounds 5 --out-json reports/cli_bench.json --out-md reports/cli_bench.md
@@ -149,4 +149,4 @@ python3 scripts/fetch_real_corpora.py --verify
 
 - [**Benchmark Methodology & Statistical Rigor (`docs/METHODOLOGY.md`)**](docs/METHODOLOGY.md) — Academic & industry foundations (`ripgrep`, `rebar`, `ugrep`, Hyperscan/Vectorscan, RE2/ReDoS, Kalibera & Jones, Mytkowicz), warm/cold cache protocols, ABBA scheduling, adaptive microbench calibration, and parity oracle specification.
 - [**Corpus Specification & Data-Quality Gates (`docs/CORPUS_SPEC.md`)**](docs/CORPUS_SPEC.md) — 4-tier architecture (v1.1.0), synthetic anti-patterns avoided, exact mathematical quality gates ($H_1$, $H_2$, `zstd -3`, line-length distributions, Zipf, encodings), and manifest schema `1.1`.
-- [**7-Domain Scenario Coverage Matrix (`docs/SCENARIO_MATRIX.md`)**](docs/SCENARIO_MATRIX.md) — Complete mapping of `libwebgrep v0.10.1` capabilities across Zig Service API (34 tests), 59/59-function C11 ABI (17 sections), 61 microbenchmarks, 83 CLI parity/benchmark queries, and verified upstream behavioral notes.
+- [**7-Domain Scenario Coverage Matrix (`docs/SCENARIO_MATRIX.md`)**](docs/SCENARIO_MATRIX.md) — Complete mapping of `libwebgrep v0.10.2` capabilities across Zig Service API (34 tests), 59/59-function C11 ABI (17 sections), 61 microbenchmarks, 88 CLI parity/benchmark queries, and permanent `v0.10.2` regression guards.

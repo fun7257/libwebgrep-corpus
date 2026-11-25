@@ -26,7 +26,7 @@ This document defines the scientific methodology governing all benchmarks, confo
 
 Lessons from flawed micro-suites (e.g., `mariomka/regex-benchmark` and CLBG `regex-redux`) dictate strict prohibitions in `libwebgrep-corpus`:
 
-1. **No 2–5 Pattern Toy Suites**: A handful of fixed patterns is trivially over-fitted. Our standardized query catalog (`suites/queries/standard_queries.json`) contains **83 curated queries across 10 categories** (**47** benchmark queries + **36** parity-only queries marked `"benchmark": false`), backed by **34** Zig conformance tests, **17** C11 ABI sections (59/59 functions), and **61** Zig in-process microbenchmarks.
+1. **No 2–5 Pattern Toy Suites**: A handful of fixed patterns is trivially over-fitted. Our standardized query catalog (`suites/queries/standard_queries.json`) contains **88 curated queries across 10 categories** (**47** benchmark queries + **41** parity-only queries marked `"benchmark": false`), backed by **34** Zig conformance tests, **17** C11 ABI sections (59/59 functions), and **61** Zig in-process microbenchmarks.
 2. **No Silent Semantic Mismatches**: Comparing ASCII-only `-w` against Unicode `-w`, or ignoring `.gitignore` in one tool while honoring it in another, invalidates every speedup ratio. Every query declares explicit flags supported by both `wg-cli` and `rg 16.0.0`, and is verified by a hard output-parity oracle before any timed run.
 3. **No Uniform Synthetic Noise**: Copy-pasted templates (compressing >10x) or uniform random bytes (~8.0 bits/byte) are rejected automatically by `gen/verify_corpus.py`.
 4. **No Shell Wrapper Noise**: Never time `sh -c "..."`. `cache-ctl exec` invokes `execve` directly after pinning CPU affinity and redirecting file descriptors.
@@ -84,7 +84,7 @@ Round 4: A -> B
   - Measures wall-clock duration with `clock_gettime(CLOCK_MONOTONIC_RAW)` (immune to NTP slew adjustments).
   - Captures kernel `wait4(2)` `struct rusage` (`ru_maxrss` peak RSS in KiB, `utime_ms` user CPU ms, `stime_ms` system CPU ms) and reports medians in console output, JSON, and Markdown tables.
 - **Filter-Aware `compute_target_bytes`**: For directory targets (such as `code_tree/`), `run_bench.py` resolves searched files via `rg --no-config --files -0` using the query's actual walk filters (`-t`, `-T`, `-g`, `--iglob`, `--hidden`, `--no-ignore`, `--max-depth`) so reported `MiB/s` reflects the true searched bytes rather than ignored build artifacts.
-- **Benchmark vs. Parity-Only Split**: Queries marked `"benchmark": false` (36 of 83 queries) are always verified by the output-parity oracle (`--parity-only` and pre-timing gate), and are skipped during default timed runs unless `--include-parity-only` is passed.
+- **Benchmark vs. Parity-Only Split**: Queries marked `"benchmark": false` (41 of 88 queries) are always verified by the output-parity oracle (`--parity-only` and pre-timing gate), and are skipped during default timed runs unless `--include-parity-only` is passed.
 - Single-process Zig (**61** benchmarks) and C ABI microbenchmarks run in `ReleaseFast` (`-Doptimize=ReleaseFast`) with explicit ISA selection (`-Dteddy=avx2|ssse3|neon|runtime|off`).
 
 ---
