@@ -1,7 +1,8 @@
-//! Top-level Zig conformance and service-API test runner for `libwebgrep v0.10.2`.
+//! Top-level Zig conformance and service-API test runner for `libwebgrep v0.10.3`.
 //!
 //! Strictly imports `@import("libwebgrep")` (`src/root.zig`, public API only) and exercises
-//! all 7 domains against `corpus/fixtures/` (plus optional `corpus/generated/standard/`).
+//! all 7 domains plus hardware `PROT_NONE` SIMD guard-page sweeps deterministically against
+//! tracked Tier 0 `corpus/fixtures/`.
 
 const std = @import("std");
 const libwebgrep = @import("libwebgrep");
@@ -9,6 +10,7 @@ const libwebgrep = @import("libwebgrep");
 pub const helpers = @import("helpers.zig");
 pub const domain_literals_multi = @import("domain_literals_multi.zig");
 pub const domain_regex = @import("domain_regex.zig");
+pub const domain_simd_guard = @import("domain_simd_guard.zig");
 pub const domain_encodings_compression = @import("domain_encodings_compression.zig");
 pub const domain_walk_service = @import("domain_walk_service.zig");
 

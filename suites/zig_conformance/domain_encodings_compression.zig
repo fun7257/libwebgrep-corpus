@@ -105,7 +105,8 @@ test "Domain 4: Transcoded octet/BOM/no-BOM parity (UTF-8, GBK, UTF-16LE/BE, UTF
 
     var re_han = try wg.Regex.init(gpa, "\\p{Han}+", .{});
     defer re_han.deinit();
-    var ref_han_matches: ?u64 = null;
+    const exp_han_matches = try ec.getU64(&.{ "encodings", "transcoded_triplet", "script_counts", "\\p{Han}+", "matches" });
+    const exp_han_lines = try ec.getU64(&.{ "encodings", "transcoded_triplet", "script_counts", "\\p{Han}+", "matched_lines" });
 
     for (cases) |c| {
         const bytes = try helpers.readFixture(gpa, io, c.path);
@@ -139,53 +140,11 @@ test "Domain 4: Transcoded octet/BOM/no-BOM parity (UTF-8, GBK, UTF-16LE/BE, UTF
             try std.testing.expect(std.unicode.utf8ValidateSlice(ev.bytes));
         }
 
-        // Cross-encoding regex \p{Han}+ parity
+        // Cross-encoding regex \p{Han}+ exact ground-truth parity against expected_counts.json
         var s_han = helpers.CountEventSink{};
         const r_han = try wg.searchSourceSlice(helpers.CountEventSink, &s_han, c.path, bytes, &re_han, cfg);
-        if (ref_han_matches) |ref_m| {
-            try std.testing.expectEqual(ref_m, r_han.matches);
-        } else {
-            try std.testing.expect(r_han.matches > 0);
-            ref_han_matches = r_han.matches;
-        }
-    }
-
-    // Optional Tier 1 standard multilingual corpus parity (UTF-8 == GBK == UTF-16LE)
-    if (try helpers.readOptionalFile(gpa, io, "corpus/generated/standard/multilingual_utf8.txt")) |m_u8| {
-        defer gpa.free(m_u8);
-        if (try helpers.readOptionalFile(gpa, io, "corpus/generated/standard/multilingual_gbk.txt")) |m_gbk| {
-            defer gpa.free(m_gbk);
-            if (try helpers.readOptionalFile(gpa, io, "corpus/generated/standard/multilingual_utf16le.txt")) |m_u16| {
-                defer gpa.free(m_u16);
-                var s1 = helpers.CountEventSink{};
-                var s2 = helpers.CountEventSink{};
-                var s3 = helpers.CountEventSink{};
-                const r1 = try wg.searchSourceSlice(helpers.CountEventSink, &s1, "u8", m_u8, &re_han, .{
-                    .max_source_bytes = 32 * 1024 * 1024,
-                    .max_request_bytes = 32 * 1024 * 1024,
-                    .max_output_bytes = 8 * 1024 * 1024,
-                });
-                const r2 = try wg.searchSourceSlice(helpers.CountEventSink, &s2, "gbk", m_gbk, &re_han, .{
-                    .encoding = .gbk,
-                    .allocator = gpa,
-                    .max_source_bytes = 32 * 1024 * 1024,
-                    .max_request_bytes = 32 * 1024 * 1024,
-                    .max_decode_bytes = 16 * 1024 * 1024,
-                    .max_output_bytes = 8 * 1024 * 1024,
-                });
-                const r3 = try wg.searchSourceSlice(helpers.CountEventSink, &s3, "u16", m_u16, &re_han, .{
-                    .encoding = .auto,
-                    .allocator = gpa,
-                    .max_source_bytes = 32 * 1024 * 1024,
-                    .max_request_bytes = 32 * 1024 * 1024,
-                    .max_decode_bytes = 16 * 1024 * 1024,
-                    .max_output_bytes = 8 * 1024 * 1024,
-                });
-                try std.testing.expect(r1.matches > 0);
-                try std.testing.expectEqual(r1.matches, r2.matches);
-                try std.testing.expectEqual(r1.matches, r3.matches);
-            }
-        }
+        try std.testing.expectEqual(exp_han_matches, r_han.matches);
+        try std.testing.expectEqual(exp_han_lines, r_han.matched_lines);
     }
 }
 
@@ -305,6 +264,26 @@ test "Domain 4: All remaining Encoding modes (Latin-1, Windows-1252, GB18030, Sh
         try std.testing.expectEqual(@as(u64, 3), exp_zh);
         _ = try expectExactSliceCount(gpa, u8_multi, "中文检索测试", .{ .encoding = .detect, .allocator = gpa }, exp_zh);
         _ = try expectExactStreamCount(gpa, u8_multi, "中文检索测试", .{ .encoding = .detect, .allocator = gpa }, exp_zh);
+
+        // Exact Unicode script ground-truth counts from expected_counts.json (\p{Han}+, \p{Greek}+, \p{Cyrillic}+)
+        for ([_][]const u8{ "\\p{Han}+", "\\p{Greek}+", "\\p{Cyrillic}+" }) |script_pat| {
+            const exp_sm = try ec.getU64(&.{ "encodings", "utf8_multilingual.txt", "script_counts", script_pat, "matches" });
+            const exp_sl = try ec.getU64(&.{ "encodings", "utf8_multilingual.txt", "script_counts", script_pat, "matched_lines" });
+            const exp_lns = try ec.getU64Slice(gpa, &.{ "encodings", "utf8_multilingual.txt", "script_counts", script_pat, "line_numbers" });
+            defer gpa.free(exp_lns);
+
+            var re_sc = try wg.Regex.init(gpa, script_pat, .{});
+            defer re_sc.deinit();
+            var rec_sc = helpers.EventRecorder.init(gpa);
+            defer rec_sc.deinit();
+            const r_sc = try wg.searchSourceSlice(helpers.EventRecorder, &rec_sc, "u8_multi", u8_multi, &re_sc, .{});
+            try std.testing.expectEqual(exp_sm, r_sc.matches);
+            try std.testing.expectEqual(exp_sl, r_sc.matched_lines);
+            try std.testing.expectEqual(exp_lns.len, rec_sc.match_lines.items.len);
+            for (rec_sc.match_lines.items, exp_lns) |ev, want_ln| {
+                try std.testing.expectEqual(want_ln, ev.line_number);
+            }
+        }
 
         // UTF-32LE / UTF-32BE BOM under .detect
         const exp_t_zh = try ec.getU64(&.{ "encodings", "transcoded_triplet", "counts", "检索引擎" });
@@ -859,9 +838,12 @@ test "Domain 5: All 10 Compression codecs (.none/.auto/.gz/.zst/.xz/.bz2/.lz4/.z
 
     var re_word = try wg.Regex.init(gpa, "[A-Za-z]{5,}", .{});
     defer re_word.deinit();
+    const exp_re_matches = try ec.getU64(&.{ "compressed", "sample.txt", "regex_matches", "[A-Za-z]{5,}", "matches" });
+    const exp_re_lines = try ec.getU64(&.{ "compressed", "sample.txt", "regex_matches", "[A-Za-z]{5,}", "matched_lines" });
     var s_plain = helpers.CountEventSink{};
     const r_plain = try wg.searchSourceSlice(helpers.CountEventSink, &s_plain, "plain", plain, &re_word, .{});
-    try std.testing.expect(r_plain.matches > 0);
+    try std.testing.expectEqual(exp_re_matches, r_plain.matches);
+    try std.testing.expectEqual(exp_re_lines, r_plain.matched_lines);
 
     const CodecCase = struct {
         path: []const u8,
@@ -1162,8 +1144,12 @@ test "Domain 5: All 8 ArchiveFormats, searchArchive, searchTarStream, ArchiveTre
     const exp_long_len = try ec.getU64(&.{ "compressed", "archive_long_path_len" });
 
     var f_arch = try wg.Finder.init("ARCHIVE_NEEDLE_HIT", .{});
-    var re_word = try wg.Regex.init(gpa, "[A-Za-z]{4,}", .{});
+    var re_word = try wg.Regex.init(gpa, "[A-Za-z]{5,}", .{});
     defer re_word.deinit();
+    const exp_tar_re_matches = try ec.getU64(&.{ "compressed", "archive.tar", "regex_matches", "[A-Za-z]{5,}", "matches" });
+    const exp_tar_re_lines = try ec.getU64(&.{ "compressed", "archive.tar", "regex_matches", "[A-Za-z]{5,}", "matched_lines" });
+    const exp_pax_re_matches = try ec.getU64(&.{ "compressed", "archive_pax.tar", "regex_matches", "[A-Za-z]{5,}", "matches" });
+    const exp_pax_re_lines = try ec.getU64(&.{ "compressed", "archive_pax.tar", "regex_matches", "[A-Za-z]{5,}", "matched_lines" });
 
     // Reference .tar archive (includes >110B GNU @LongLink path)
     const tar_bytes = try helpers.readFixture(gpa, io, "corpus/fixtures/compressed/archive.tar");
@@ -1183,6 +1169,8 @@ test "Domain 5: All 8 ArchiveFormats, searchArchive, searchTarStream, ArchiveTre
 
     var s_ref_w = helpers.CountEventSink{};
     const sum_ref_w = try wg.searchArchiveSlice(helpers.CountEventSink, gpa, io, &s_ref_w, tar_bytes, &re_word, .{});
+    try std.testing.expectEqual(exp_tar_re_matches, sum_ref_w.matches);
+    try std.testing.expectEqual(exp_tar_re_lines, sum_ref_w.matched_lines);
 
     // All 8 ArchiveFormats (.tar, archive_pax.tar, .tar.gz, .tar.zst, .tar.xz, .tar.bz2, .tar.lz4, .zip)
     const ArchCase = struct {
@@ -1217,13 +1205,13 @@ test "Domain 5: All 8 ArchiveFormats, searchArchive, searchTarStream, ArchiveTre
         });
         try std.testing.expectEqual(exp_needles, sum_exp.matches);
 
-        // Word-count parity with reference archive.tar (except archive_pax.tar which may differ slightly in filler)
-        if (!std.mem.endsWith(u8, ac.path, "archive_pax.tar")) {
-            var s_w = helpers.CountEventSink{};
-            const sum_w = try wg.searchArchiveSlice(helpers.CountEventSink, gpa, io, &s_w, bytes, &re_word, .{});
-            try std.testing.expectEqual(sum_ref_w.matches, sum_w.matches);
-            try std.testing.expectEqual(sum_ref_w.matched_lines, sum_w.matched_lines);
-        }
+        // Exact ground-truth regex word-count parity across ALL 8 archive formats including archive_pax.tar
+        const want_w_matches = if (std.mem.endsWith(u8, ac.path, "archive_pax.tar")) exp_pax_re_matches else exp_tar_re_matches;
+        const want_w_lines = if (std.mem.endsWith(u8, ac.path, "archive_pax.tar")) exp_pax_re_lines else exp_tar_re_lines;
+        var s_w = helpers.CountEventSink{};
+        const sum_w = try wg.searchArchiveSlice(helpers.CountEventSink, gpa, io, &s_w, bytes, &re_word, .{});
+        try std.testing.expectEqual(want_w_matches, sum_w.matches);
+        try std.testing.expectEqual(want_w_lines, sum_w.matched_lines);
 
         // 2. searchArchive from *std.Io.Reader
         var rdr_a = std.Io.Reader.fixed(bytes);
@@ -1373,43 +1361,52 @@ test "Domain 5: All 8 ArchiveFormats, searchArchive, searchTarStream, ArchiveTre
     }
 }
 
-test "Domain 5: Security — Zip-Bombs (.gz/.zst/.zip), Zip-Slips (tar/zip/hardlink), Corrupt Streams & Archives" {
+test "Domain 5: Security — Isolated Zip-Bomb Ratio vs Byte Cap, Zip-Slips, Encrypted ZIP & All Corrupt Streams/Archives" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
     var f = try wg.Finder.init("NEEDLE", .{});
 
-    // 1. Zip-Bombs (.gz and .zst): MUST stop immediately with LimitHit.decompressed_bytes / error.DecompressLimit
+    // Moderate-ratio valid RFC 1952 gzip payload: 45 B compressed -> 1,016 B uncompressed (22.58x ratio)
+    // Content: ('A' * 1000) + "\nRATIO_PROBE_OK\n"
+    const moderate_ratio_gz = [_]u8{
+        0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0x73, 0x74, 0x1c, 0x05, 0xa3,
+        0x60, 0x14, 0x0c, 0x77, 0xc0, 0x15, 0xe4, 0x18, 0xe2, 0xe9, 0x1f, 0x1f, 0x10, 0xe4, 0xef,
+        0xe4, 0x1a, 0xef, 0xef, 0xcd, 0x05, 0x00, 0x59, 0xfa, 0x43, 0xc4, 0xf8, 0x03, 0x00, 0x00,
+    };
+
     const stream_bombs = [_]struct { path: []const u8, mode: wg.Compression }{
         .{ .path = "corpus/fixtures/security/zip_bomb.gz", .mode = .gzip },
         .{ .path = "corpus/fixtures/security/zip_bomb.zst", .mode = .zstd },
     };
-    for (stream_bombs) |sb| {
-        const bomb = try helpers.readFixture(gpa, io, sb.path);
-        defer gpa.free(bomb);
 
-        var rdr = std.Io.Reader.fixed(bomb);
-        var rec = helpers.EventRecorder.init(gpa);
-        defer rec.deinit();
-        const r = try wg.searchSource(helpers.EventRecorder, gpa, &rec, &rdr, sb.path, &f, .{
-            .compression = .auto,
-            .max_compression_ratio = 100,
-            .max_decompressed_bytes = 512 * 1024,
-        });
-        try std.testing.expectEqual(wg.LimitHit.decompressed_bytes, r.limit_hit);
-        try std.testing.expect(r.partial);
-
-        var dec_bytes: u64 = 0;
-        var omap = wg.decompress.OffsetMap{};
-        defer omap.deinit(gpa);
-        try std.testing.expectError(
-            error.DecompressLimit,
-            wg.decompress.decompressSlice(gpa, bomb, sb.mode, 0, 512 * 1024, 100, &dec_bytes, &omap),
-        );
-    }
-
-    // Archive Zip-Bomb (zip_bomb.zip): MUST reject with error.ArchiveLimit
+    // 1A. ISOLATED `max_compression_ratio` enforcement (`max_decompressed_bytes = 64 MiB` >> 10 MiB bomb)
     {
+        for (stream_bombs) |sb| {
+            const bomb = try helpers.readFixture(gpa, io, sb.path);
+            defer gpa.free(bomb);
+
+            var rdr = std.Io.Reader.fixed(bomb);
+            var rec = helpers.EventRecorder.init(gpa);
+            defer rec.deinit();
+            const r = try wg.searchSource(helpers.EventRecorder, gpa, &rec, &rdr, sb.path, &f, .{
+                .compression = .auto,
+                .max_compression_ratio = 50,
+                .max_decompressed_bytes = 64 * 1024 * 1024,
+            });
+            try std.testing.expectEqual(wg.LimitHit.decompressed_bytes, r.limit_hit);
+            try std.testing.expect(r.partial);
+
+            var dec_bytes: u64 = 0;
+            var omap = wg.decompress.OffsetMap{};
+            defer omap.deinit(gpa);
+            try std.testing.expectError(
+                error.DecompressLimit,
+                wg.decompress.decompressSlice(gpa, bomb, sb.mode, 0, 64 * 1024 * 1024, 50, &dec_bytes, &omap),
+            );
+        }
+
+        // Archive isolated ratio check (`max_total_bytes` & `max_entry_bytes` set well above 10 MiB)
         const bomb_zip = try helpers.readFixture(gpa, io, "corpus/fixtures/security/zip_bomb.zip");
         defer gpa.free(bomb_zip);
         var s = helpers.CountEventSink{};
@@ -1417,11 +1414,132 @@ test "Domain 5: Security — Zip-Bombs (.gz/.zst/.zip), Zip-Slips (tar/zip/hardl
             error.ArchiveLimit,
             wg.searchArchiveSlice(helpers.CountEventSink, gpa, io, &s, bomb_zip, &f, .{
                 .archive = .{
-                    .max_compression_ratio = 100,
-                    .max_total_bytes = 512 * 1024,
+                    .max_compression_ratio = 50,
+                    .max_entry_bytes = 64 * 1024 * 1024,
+                    .max_total_bytes = 64 * 1024 * 1024,
                 },
             }),
         );
+
+        // Positive/negative ratio threshold check on valid 22.58x moderate-ratio gzip:
+        // ratio = 5 MUST trip even with 64 MiB byte cap; raising ratio = 50 MUST succeed & find needle.
+        var f_ratio = try wg.Finder.init("RATIO_PROBE_OK", .{});
+        {
+            var rdr_trip = std.Io.Reader.fixed(&moderate_ratio_gz);
+            var rec_trip = helpers.EventRecorder.init(gpa);
+            defer rec_trip.deinit();
+            const r_trip = try wg.searchSource(helpers.EventRecorder, gpa, &rec_trip, &rdr_trip, "mod.gz", &f_ratio, .{
+                .compression = .gzip,
+                .max_compression_ratio = 5,
+                .max_decompressed_bytes = 64 * 1024 * 1024,
+            });
+            try std.testing.expectEqual(wg.LimitHit.decompressed_bytes, r_trip.limit_hit);
+            try std.testing.expect(r_trip.partial);
+
+            var dec_bytes: u64 = 0;
+            var omap = wg.decompress.OffsetMap{};
+            defer omap.deinit(gpa);
+            try std.testing.expectError(
+                error.DecompressLimit,
+                wg.decompress.decompressSlice(gpa, &moderate_ratio_gz, .gzip, 0, 64 * 1024 * 1024, 5, &dec_bytes, &omap),
+            );
+        }
+        {
+            var rdr_ok = std.Io.Reader.fixed(&moderate_ratio_gz);
+            var rec_ok = helpers.EventRecorder.init(gpa);
+            defer rec_ok.deinit();
+            const r_ok = try wg.searchSource(helpers.EventRecorder, gpa, &rec_ok, &rdr_ok, "mod.gz", &f_ratio, .{
+                .compression = .gzip,
+                .max_compression_ratio = 50,
+                .max_decompressed_bytes = 64 * 1024 * 1024,
+            });
+            try std.testing.expectEqual(wg.Outcome.complete, r_ok.outcome);
+            try std.testing.expectEqual(wg.LimitHit.none, r_ok.limit_hit);
+            try std.testing.expectEqual(@as(u64, 1), r_ok.matches);
+
+            var dec_bytes: u64 = 0;
+            var omap = wg.decompress.OffsetMap{};
+            defer omap.deinit(gpa);
+            const plain_mod = (try wg.decompress.decompressSlice(
+                gpa,
+                &moderate_ratio_gz,
+                .gzip,
+                0,
+                64 * 1024 * 1024,
+                50,
+                &dec_bytes,
+                &omap,
+            )) orelse return error.ExpectedDecompression;
+            defer gpa.free(plain_mod);
+            try std.testing.expectEqual(@as(u64, 1016), dec_bytes);
+            try std.testing.expect(std.mem.endsWith(u8, plain_mod, "\nRATIO_PROBE_OK\n"));
+        }
+    }
+
+    // 1B. ISOLATED `max_decompressed_bytes` enforcement (`max_compression_ratio = maxInt(u64)` disabled)
+    {
+        for (stream_bombs) |sb| {
+            const bomb = try helpers.readFixture(gpa, io, sb.path);
+            defer gpa.free(bomb);
+
+            var rdr = std.Io.Reader.fixed(bomb);
+            var rec = helpers.EventRecorder.init(gpa);
+            defer rec.deinit();
+            const r = try wg.searchSource(helpers.EventRecorder, gpa, &rec, &rdr, sb.path, &f, .{
+                .compression = .auto,
+                .max_compression_ratio = std.math.maxInt(u64),
+                .max_decompressed_bytes = 256 * 1024,
+            });
+            try std.testing.expectEqual(wg.LimitHit.decompressed_bytes, r.limit_hit);
+            try std.testing.expect(r.partial);
+
+            var dec_bytes: u64 = 0;
+            var omap = wg.decompress.OffsetMap{};
+            defer omap.deinit(gpa);
+            try std.testing.expectError(
+                error.DecompressLimit,
+                wg.decompress.decompressSlice(gpa, bomb, sb.mode, 0, 256 * 1024, std.math.maxInt(u64), &dec_bytes, &omap),
+            );
+        }
+
+        // Archive isolated byte-cap check (ratio disabled via maxInt(u64))
+        const bomb_zip = try helpers.readFixture(gpa, io, "corpus/fixtures/security/zip_bomb.zip");
+        defer gpa.free(bomb_zip);
+        var s = helpers.CountEventSink{};
+        try std.testing.expectError(
+            error.ArchiveLimit,
+            wg.searchArchiveSlice(helpers.CountEventSink, gpa, io, &s, bomb_zip, &f, .{
+                .archive = .{
+                    .max_compression_ratio = std.math.maxInt(u64),
+                    .max_total_bytes = 256 * 1024,
+                },
+            }),
+        );
+
+        // Byte cap threshold on 1,016 B valid gzip with ratio disabled: 512 B trips, 4096 B succeeds
+        var f_ratio = try wg.Finder.init("RATIO_PROBE_OK", .{});
+        {
+            var rdr_cap = std.Io.Reader.fixed(&moderate_ratio_gz);
+            var s_cap = helpers.CountEventSink{};
+            const r_cap = try wg.searchSource(helpers.CountEventSink, gpa, &s_cap, &rdr_cap, "cap.gz", &f_ratio, .{
+                .compression = .gzip,
+                .max_compression_ratio = std.math.maxInt(u64),
+                .max_decompressed_bytes = 512,
+            });
+            try std.testing.expectEqual(wg.LimitHit.decompressed_bytes, r_cap.limit_hit);
+            try std.testing.expect(r_cap.partial);
+        }
+        {
+            var rdr_pass = std.Io.Reader.fixed(&moderate_ratio_gz);
+            var s_pass = helpers.CountEventSink{};
+            const r_pass = try wg.searchSource(helpers.CountEventSink, gpa, &s_pass, &rdr_pass, "cap.gz", &f_ratio, .{
+                .compression = .gzip,
+                .max_compression_ratio = std.math.maxInt(u64),
+                .max_decompressed_bytes = 4096,
+            });
+            try std.testing.expectEqual(wg.Outcome.complete, r_pass.outcome);
+            try std.testing.expectEqual(@as(u64, 1), r_pass.matches);
+        }
     }
 
     // 2. Zip-Slips (zip_slip.tar, zip_slip.zip, zip_slip_hardlink.tar): MUST reject with error.PathTraversal
@@ -1453,22 +1571,46 @@ test "Domain 5: Security — Zip-Bombs (.gz/.zst/.zip), Zip-Slips (tar/zip/hardl
         );
     }
 
-    // 3. Corrupt truncated compressed streams (.gz, .zst, .xz, .bz2, .lz4): soft_error == .read_failed, decompressSlice -> CorruptStream
-    for ([_][]const u8{
-        "corpus/fixtures/security/corrupt_truncated.gz",
-        "corpus/fixtures/security/corrupt_truncated.zst",
-        "corpus/fixtures/security/corrupt_truncated.xz",
-        "corpus/fixtures/security/corrupt_truncated.bz2",
-        "corpus/fixtures/security/corrupt_truncated.lz4",
-    }) |cpath| {
-        const corrupt = try helpers.readFixture(gpa, io, cpath);
+    // 3. Encrypted ZIP fixture (`encrypted_entry.zip`): MUST reject with distinct error.UnsupportedFormat
+    {
+        const enc_zip = try helpers.readFixture(gpa, io, "corpus/fixtures/security/encrypted_entry.zip");
+        defer gpa.free(enc_zip);
+        try std.testing.expectError(
+            error.UnsupportedFormat,
+            wg.ArchiveTree.initFromSlice(gpa, enc_zip, .{}),
+        );
+        var s_enc = helpers.CountEventSink{};
+        try std.testing.expectError(
+            error.UnsupportedFormat,
+            wg.searchArchiveSlice(helpers.CountEventSink, gpa, io, &s_enc, enc_zip, &f, .{}),
+        );
+        var rdr_enc = std.Io.Reader.fixed(enc_zip);
+        try std.testing.expectError(
+            error.UnsupportedFormat,
+            wg.searchArchive(helpers.CountEventSink, gpa, io, &s_enc, &rdr_enc, &f, .{}),
+        );
+    }
+
+    // 4. Corrupt truncated compressed streams (.gz, .zst, .xz, .bz2, .lz4, .br, .zlib):
+    //    soft_error == .read_failed, decompressSlice -> error.CorruptStream
+    const CorruptStreamCase = struct { path: []const u8, mode: wg.Compression };
+    for ([_]CorruptStreamCase{
+        .{ .path = "corpus/fixtures/security/corrupt_truncated.gz", .mode = .auto },
+        .{ .path = "corpus/fixtures/security/corrupt_truncated.zst", .mode = .auto },
+        .{ .path = "corpus/fixtures/security/corrupt_truncated.xz", .mode = .auto },
+        .{ .path = "corpus/fixtures/security/corrupt_truncated.bz2", .mode = .auto },
+        .{ .path = "corpus/fixtures/security/corrupt_truncated.lz4", .mode = .auto },
+        .{ .path = "corpus/fixtures/security/corrupt_truncated.br", .mode = .brotli },
+        .{ .path = "corpus/fixtures/security/corrupt_truncated.zlib", .mode = .zlib },
+    }) |cc| {
+        const corrupt = try helpers.readFixture(gpa, io, cc.path);
         defer gpa.free(corrupt);
 
         var rdr = std.Io.Reader.fixed(corrupt);
         var rec = helpers.EventRecorder.init(gpa);
         defer rec.deinit();
-        const r = try wg.searchSource(helpers.EventRecorder, gpa, &rec, &rdr, cpath, &f, .{
-            .compression = .auto,
+        const r = try wg.searchSource(helpers.EventRecorder, gpa, &rec, &rdr, cc.path, &f, .{
+            .compression = cc.mode,
         });
         try std.testing.expectEqual(@as(?wg.SoftError, .read_failed), r.soft_error);
         try std.testing.expectEqual(@as(u64, 1), rec.end_count);
@@ -1478,11 +1620,11 @@ test "Domain 5: Security — Zip-Bombs (.gz/.zst/.zip), Zip-Slips (tar/zip/hardl
         defer omap.deinit(gpa);
         try std.testing.expectError(
             error.CorruptStream,
-            wg.decompress.decompressSlice(gpa, corrupt, .auto, 0, 1024 * 1024, 100, &dec_bytes, &omap),
+            wg.decompress.decompressSlice(gpa, corrupt, cc.mode, 0, 1024 * 1024, 100, &dec_bytes, &omap),
         );
     }
 
-    // 4. Corrupt truncated archives (.tar, .zip): error.CorruptArchive without panic or leak
+    // 5. Corrupt truncated archives (.tar, .zip): error.CorruptArchive without panic or leak
     for ([_][]const u8{
         "corpus/fixtures/security/corrupt_truncated.tar",
         "corpus/fixtures/security/corrupt_truncated.zip",

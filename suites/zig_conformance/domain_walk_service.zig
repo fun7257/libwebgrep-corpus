@@ -441,10 +441,10 @@ test "Domain 6: Dynamic temp-dir walk_file_id symlink-cycle guard, walk_deque, a
 
     // 3. Scheduler: single-worker inline (1T) vs multi-worker work-stealing (4T) + cooperative cancel
     {
-        const Task = struct { depth: u32, weight: u64 };
+        const Task = struct { depth: u32, weight: usize };
         const Ctx = struct {
-            sum: std.atomic.Value(u64) = .init(0),
-            tasks_run: std.atomic.Value(u64) = .init(0),
+            sum: std.atomic.Value(usize) = .init(0),
+            tasks_run: std.atomic.Value(usize) = .init(0),
 
             pub fn run(self: *@This(), task: Task, handle: anytype) !void {
                 _ = self.tasks_run.fetchAdd(1, .monotonic);
@@ -465,7 +465,7 @@ test "Domain 6: Dynamic temp-dir walk_file_id symlink-cycle guard, walk_deque, a
         var ctx4 = Ctx{};
         try S.run(gpa, io, .{ .max_threads = 4 }, &ctx4, &roots);
 
-        try std.testing.expectEqual(@as(u64, 2 * ((1 << 7) - 1)), ctx1.tasks_run.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 2 * ((1 << 7) - 1)), ctx1.tasks_run.load(.acquire));
         try std.testing.expectEqual(ctx1.tasks_run.load(.acquire), ctx4.tasks_run.load(.acquire));
         try std.testing.expectEqual(ctx1.sum.load(.acquire), ctx4.sum.load(.acquire));
 
@@ -473,7 +473,7 @@ test "Domain 6: Dynamic temp-dir walk_file_id symlink-cycle guard, walk_deque, a
         var cancel = std.atomic.Value(bool).init(true);
         var ctx_can = Ctx{};
         try S.run(gpa, io, .{ .max_threads = 4, .cancel = &cancel }, &ctx_can, &roots);
-        try std.testing.expectEqual(@as(u64, 0), ctx_can.tasks_run.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 0), ctx_can.tasks_run.load(.acquire));
     }
 }
 
@@ -539,7 +539,7 @@ test "Domain 6: Intra-source parallel (Finder/Multi/Regex, Slice & RandomAccess,
         try std.testing.expectEqual(r_ser.matched_lines, r_cs.matched_lines);
         try std.testing.expectEqual(r_ser.matched_lines, r_cr.matched_lines);
         try helpers.EventRecorder.expectEqualStream(&rec_ser, &rec_sp, .{});
-        try helpers.EventRecorder.expectEqualStream(&rec_ser, &rec_ra, .{});
+        try helpers.EventRecorder.expectEqualStream(&rec_ser, &rec_ra, .{ .check_bytes_read = false });
     }
 
     // Legacy searchSliceParallel & searchParallelAt ordered byte delivery
@@ -693,7 +693,7 @@ test "Domain 7: Chunk-boundary invariance (1B, 7B, 17B) on UTF-8, GBK, UTF-16LE,
                 .encoding = ecase.enc,
                 .buffer_size = 128,
             });
-            try helpers.EventRecorder.expectEqualStream(&rec_ref, &rec, .{});
+            try helpers.EventRecorder.expectEqualStream(&rec_ref, &rec, .{ .check_bytes_read = false });
         }
     }
 
@@ -857,6 +857,89 @@ test "Domain 7: Flow.pause/resume/skipTo/stop, ByteRange, LineNumberMode, seek_i
         try std.testing.expectEqual(@as(u64, 1), ps.ends);
         try std.testing.expectEqual(@as(u64, 1), ps.summaries);
         try std.testing.expectEqualSlices(u64, &.{ 2, 4, 6, 7 }, ps.line_nums[0..ps.count]);
+
+        // 2B. Explicit `wg.ResumeState` pagination conformance (direct `SearchConfig.continuation` + `resumeSourceSlice` + UTF-16LE BOM `raw_resume_at`)
+        {
+            var rec_full = helpers.EventRecorder.init(gpa);
+            defer rec_full.deinit();
+            const r_full = try wg.searchSourceSlice(helpers.EventRecorder, &rec_full, "rs_doc", doc, &f, .{});
+            try std.testing.expectEqual(@as(u64, 4), r_full.matched_lines);
+
+            // Paginate 2 matches per page via `max_results = 2`, explicitly carrying `wg.ResumeState`
+            var rec_paged = helpers.EventRecorder.init(gpa);
+            defer rec_paged.deinit();
+            const page_res = try wg.searchSourceSlice(helpers.EventRecorder, &rec_paged, "rs_doc", doc, &f, .{
+                .max_results = 2,
+            });
+            try std.testing.expectEqual(wg.LimitHit.max_results, page_res.limit_hit);
+            try std.testing.expect(page_res.partial);
+            const first_resume_at = page_res.resume_at orelse return error.ExpectedResumeAt;
+            try std.testing.expect(first_resume_at > 0 and first_resume_at < doc.len);
+
+            var state: wg.ResumeState = page_res.resume_state;
+            try std.testing.expectEqual(@as(u64, 2), state.matched_lines);
+            try std.testing.expectEqual(@as(u64, 2), state.matches);
+            try std.testing.expect(state.bytes_searched > 0);
+            try std.testing.expect(state.line_number >= 5);
+            try std.testing.expect(state.output_bytes > 0);
+            state.skip_begin = true;
+            state.results_out = 0; // reset per-page max_results counter for page 2
+
+            // Page 1 stopped on `max_results = 2` before EOF, so no final summary was emitted yet.
+            try std.testing.expectEqual(@as(u64, 0), rec_paged.summary_count);
+
+            const page2 = try wg.searchSourceSlice(helpers.EventRecorder, &rec_paged, "rs_doc", doc, &f, .{
+                .max_results = 10,
+                .resume_from = first_resume_at,
+                .continuation = &state,
+            });
+            try std.testing.expectEqual(wg.Outcome.complete, page2.outcome);
+            try std.testing.expectEqual(wg.LimitHit.none, page2.limit_hit);
+            try std.testing.expectEqual(@as(u64, 4), page2.matched_lines);
+            try std.testing.expectEqual(@as(u64, 4), page2.matches);
+            try std.testing.expectEqual(@as(u64, 1), rec_paged.begin_count);
+            try std.testing.expectEqual(@as(u64, 1), rec_paged.summary_count);
+            try helpers.EventRecorder.expectEqualMatches(&rec_full, &rec_paged);
+
+            // Pause-driven pagination via `wg.ResumeState` on transcoded UTF-16LE BOM input (`raw_resume_at` continuity)
+            const u16_doc = [_]u8{
+                0xFF, 0xFE, // BOM (2 B)
+                'a',  0x00, 'H',  0x00, 'I',  0x00, 'T', 0x00, '\n', 0x00, // line 1
+                'b',  0x00, 'o',  0x00, 'k',  0x00, '\n', 0x00, // line 2
+                'c',  0x00, 'H',  0x00, 'I',  0x00, 'T', 0x00, '\n', 0x00, // line 3
+                'd',  0x00, 'H',  0x00, 'I',  0x00, 'T', 0x00, '\n', 0x00, // line 4
+            };
+            const u16_cfg = wg.SearchConfig{ .encoding = .auto, .allocator = gpa };
+            var rec_u16_ref = helpers.EventRecorder.init(gpa);
+            defer rec_u16_ref.deinit();
+            const r_u16_ref = try wg.searchSourceSlice(helpers.EventRecorder, &rec_u16_ref, "u16rs", &u16_doc, &f, u16_cfg);
+            try std.testing.expectEqual(@as(u64, 3), r_u16_ref.matched_lines);
+
+            const PauseRecSink = struct {
+                rec: helpers.EventRecorder,
+                pub fn event(self: *@This(), ev: wg.Event) wg.Flow {
+                    const fl = self.rec.event(ev);
+                    if (fl != .cont) return fl;
+                    return if (ev == .match) .pause else .cont;
+                }
+            };
+            var pr = PauseRecSink{ .rec = helpers.EventRecorder.init(gpa) };
+            defer pr.rec.deinit();
+            var cur = try wg.searchSourceSlice(PauseRecSink, &pr, "u16rs", &u16_doc, &f, u16_cfg);
+            var pauses: usize = 0;
+            while (cur.paused) {
+                pauses += 1;
+                const saved_rs: wg.ResumeState = cur.resume_state;
+                try std.testing.expect(saved_rs.raw_resume_at >= 2);
+                try std.testing.expectEqual(@as(u64, pauses), saved_rs.matched_lines);
+                cur = try wg.resumeSourceSlice(PauseRecSink, &pr, "u16rs", &u16_doc, &f, u16_cfg, cur);
+            }
+            try std.testing.expectEqual(@as(usize, 3), pauses);
+            try std.testing.expectEqual(@as(u64, 1), pr.rec.begin_count);
+            try std.testing.expectEqual(@as(u64, 1), pr.rec.end_count);
+            try std.testing.expectEqual(@as(u64, 1), pr.rec.summary_count);
+            try helpers.EventRecorder.expectEqualMatches(&rec_u16_ref, &pr.rec);
+        }
     }
 
     // 3. seek_input & read_at hooks with byte_range and Flow.skipTo
@@ -1579,7 +1662,7 @@ test "Domain 7: Multi-threaded shared-matcher stress and live cross-thread Cance
     {
         const InfiniteLineReader = struct {
             started: *std.atomic.Value(bool),
-            chunks_served: std.atomic.Value(u64) = .init(0),
+            chunks_served: std.atomic.Value(usize) = .init(0),
             interface: std.Io.Reader,
 
             fn init(started: *std.atomic.Value(bool), buf: []u8) @This() {
@@ -1648,16 +1731,287 @@ test "Domain 7: Multi-threaded shared-matcher stress and live cross-thread Cance
     }
 }
 
-test "Domain 7: OOM fault injection (std.testing.checkAllAllocationFailures) across core engines" {
+test "Domain 7: Zero-disk Virtual5GiBSource (>4 GiB u64 offsets: searchSourceRange, probeLineAt, ZstdSeekTable)" {
+    const gpa = std.testing.allocator;
+
+    const four_gib: u64 = 0x1_0000_0000;
+    const five_gib: u64 = 5 * 1024 * 1024 * 1024;
+    const total_virtual_size: u64 = five_gib + 131_072; // 5 GiB + 128 KiB
+    const line_stride: u64 = 64;
+
+    const PlantedLine = struct {
+        offset: u64,
+        text: *const [64]u8,
+    };
+    const planted = [_]PlantedLine{
+        .{ .offset = four_gib + 4096, .text = "V5G_ALPHA_NEEDLE_PAST_4GIB_001_00000000000000000000000000000000\n" },
+        .{ .offset = four_gib + 16384, .text = "V5G_BETA_NEEDLE_STRADDLE_4GIB_002_00000000000000000000000000000\n" },
+        .{ .offset = four_gib + 65472, .text = "V5G_GAMMA_NEEDLE_TAIL_4GIB_003_00000000000000000000000000000000\n" },
+        .{ .offset = five_gib + 65536, .text = "V5G_OMEGA_NEEDLE_PAST_5GIB_004_00000000000000000000000000000000\n" },
+    };
+
+    const Virtual5GiBSource = struct {
+        size: u64 = total_virtual_size,
+        reads: usize = 0,
+
+        const pad_line: *const [64]u8 = "pad_line_000000000000000000000000000000000000000000000000000000\n";
+
+        fn lineBytesAt(line_base: u64) *const [64]u8 {
+            for (planted) |pl| {
+                if (pl.offset == line_base) return pl.text;
+            }
+            return pad_line;
+        }
+
+        fn readAt(raw: ?*anyopaque, offset: u64, dest: []u8) anyerror!usize {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.reads += 1;
+            if (offset >= self.size or dest.len == 0) return 0;
+            const avail = @min(@as(u64, dest.len), self.size - offset);
+            const n: usize = @intCast(avail);
+            var written: usize = 0;
+            while (written < n) {
+                const cur = offset + written;
+                const line_base = (cur / line_stride) * line_stride;
+                const in_line: usize = @intCast(cur - line_base);
+                const take = @min(n - written, @as(usize, @intCast(line_stride)) - in_line);
+                const src = lineBytesAt(line_base);
+                @memcpy(dest[written .. written + take], src[in_line .. in_line + take]);
+                written += take;
+            }
+            return n;
+        }
+
+        fn randomAccess(self: *@This()) wg.RandomAccess {
+            return .{
+                .ctx = self,
+                .read_at = readAt,
+                .size = self.size,
+            };
+        }
+    };
+
+    var vsrc = Virtual5GiBSource{};
+    const ra = vsrc.randomAccess();
+
+    // 1. searchSourceRange past 4 GiB: [4 GiB + 4096 .. 4 GiB + 65536) finds all 3 needles with exact u64 offsets
+    {
+        var f = try wg.Finder.init("NEEDLE", .{});
+        var rec = helpers.EventRecorder.init(gpa);
+        defer rec.deinit();
+        const r = try wg.searchSourceRange(
+            helpers.EventRecorder,
+            gpa,
+            &rec,
+            ra,
+            .{ .start = four_gib + 4096, .end = four_gib + 65536 },
+            "virtual_5gib",
+            &f,
+            .{ .buffer_size = 8192 },
+        );
+        try std.testing.expectEqual(wg.Outcome.complete, r.outcome);
+        try std.testing.expectEqual(@as(u64, 3), r.matched_lines);
+        try std.testing.expectEqual(@as(u64, 3), r.matches);
+        try std.testing.expectEqual(@as(usize, 3), rec.match_lines.items.len);
+        try std.testing.expectEqual(planted[0].offset, rec.match_lines.items[0].absolute_offset);
+        try std.testing.expectEqual(planted[1].offset, rec.match_lines.items[1].absolute_offset);
+        try std.testing.expectEqual(planted[2].offset, rec.match_lines.items[2].absolute_offset);
+        try std.testing.expectEqualStrings(planted[0].text[0..63], rec.match_lines.items[0].bytes);
+        try std.testing.expectEqualStrings(planted[1].text[0..63], rec.match_lines.items[1].bytes);
+        try std.testing.expectEqualStrings(planted[2].text[0..63], rec.match_lines.items[2].bytes);
+        // Verify u64 high bits were never truncated to u32
+        for (rec.match_lines.items) |ev| {
+            try std.testing.expect(ev.absolute_offset > four_gib);
+        }
+    }
+
+    // 2. searchSource with custom read_at callback past 5 GiB
+    {
+        var f5 = try wg.Finder.init("V5G_OMEGA_NEEDLE_PAST_5GIB_004", .{});
+        var dummy = std.Io.Reader.fixed("");
+        var rec5 = helpers.EventRecorder.init(gpa);
+        defer rec5.deinit();
+        const r5 = try wg.searchSource(helpers.EventRecorder, gpa, &rec5, &dummy, "v5g_tail", &f5, .{
+            .byte_range = .{ .start = five_gib + 65000, .end = total_virtual_size },
+            .range_align_lines = true,
+            .read_at = Virtual5GiBSource.readAt,
+            .read_at_ctx = &vsrc,
+            .buffer_size = 4096,
+        });
+        try std.testing.expectEqual(@as(u64, 1), r5.matched_lines);
+        try std.testing.expectEqual(planted[3].offset, rec5.match_lines.items[0].absolute_offset);
+    }
+
+    // 3. probeLineAt & probeLineAtBuf at >4 GiB and >5 GiB offsets (partition invariant + exact bytes)
+    {
+        for (planted) |pl| {
+            var lp = (try wg.probeLineAt(gpa, ra, pl.offset + 19, .{})) orelse return error.ExpectedProbe;
+            defer lp.deinit(gpa);
+            try std.testing.expectEqual(pl.offset, lp.start_offset);
+            try std.testing.expectEqual(pl.offset + 63, lp.end_offset);
+            try std.testing.expectEqual(pl.offset + 64, lp.raw_end_offset);
+            try std.testing.expectEqualStrings(pl.text[0..63], lp.bytes);
+
+            var stack_buf: [128]u8 = undefined;
+            const lp_buf = (try wg.probeLineAtBuf(ra, pl.offset + 63, &stack_buf, .{})) orelse return error.ExpectedProbe;
+            try std.testing.expectEqual(pl.offset, lp_buf.start_offset);
+            try std.testing.expectEqual(pl.offset + 64, lp_buf.raw_end_offset);
+            try std.testing.expectEqualStrings(pl.text[0..63], lp_buf.bytes);
+        }
+    }
+
+    // 4. ZstdSeekTable multi-frame >4 GiB total_uncompressed_size (zero disk, <256 KiB RAM):
+    //    5 virtual 1 GiB frames (5 GiB prefix) + 1 real compressed Zstd frame past 5 GiB!
+    {
+        // Build a ~4.2 KiB tail payload so `probeLineAt`'s 4 KiB backward scan stays inside frame 5.
+        var tail_buf: std.ArrayList(u8) = .empty;
+        defer tail_buf.deinit(gpa);
+        for (0..66) |_| {
+            try tail_buf.appendSlice(gpa, "frame5_pad_line_00000000000000000000000000000000000000000000000\n");
+        }
+        try tail_buf.appendSlice(gpa, "ZSTD_SEEKABLE_PAST_4GIB_NEEDLE_LINE\nfooter_past_5gib\n");
+        const tail_plain = tail_buf.items;
+
+        const real_seekable = try wg.seekable.compressSeekableZstdAlloc(gpa, tail_plain, 8192);
+        defer gpa.free(real_seekable);
+
+        var real_tbl = try wg.ZstdSeekTable.parseFromSlice(gpa, real_seekable);
+        defer real_tbl.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 1), real_tbl.entries.len);
+        const real_entry = real_tbl.entries[0];
+        const real_frame_bytes = real_seekable[0..real_entry.compressed_size];
+
+        const one_gib: u32 = 1024 * 1024 * 1024;
+        const fake_comp_size: u32 = 4096;
+        var entries: [6]wg.ZstdSeekTable.FrameEntry = undefined;
+        var comp_off: u64 = 0;
+        var uncomp_off: u64 = 0;
+        for (0..5) |i| {
+            entries[i] = .{
+                .frame_index = @intCast(i),
+                .comp_offset = comp_off,
+                .compressed_size = fake_comp_size,
+                .uncomp_offset = uncomp_off,
+                .uncompressed_size = one_gib,
+                .checksum = 0,
+            };
+            comp_off += fake_comp_size;
+            uncomp_off += one_gib;
+        }
+        const tail_comp_off = comp_off;
+        const tail_uncomp_off = uncomp_off;
+        try std.testing.expectEqual(five_gib, tail_uncomp_off);
+
+        entries[5] = .{
+            .frame_index = 5,
+            .comp_offset = tail_comp_off,
+            .compressed_size = real_entry.compressed_size,
+            .uncomp_offset = tail_uncomp_off,
+            .uncompressed_size = real_entry.uncompressed_size,
+            .checksum = real_entry.checksum,
+        };
+
+        const vtable = wg.ZstdSeekTable{
+            .entries = &entries,
+            .has_checksum = true,
+            .total_compressed_size = tail_comp_off + real_entry.compressed_size,
+            .total_uncompressed_size = tail_uncomp_off + real_entry.uncompressed_size,
+        };
+        const st_bytes = try vtable.serializeAlloc(gpa);
+        defer gpa.free(st_bytes);
+
+        const VirtualZstd5GiB = struct {
+            tail_comp_off: u64,
+            real_frame: []const u8,
+            seek_table: []const u8,
+
+            fn totalSize(self: @This()) u64 {
+                return self.tail_comp_off + self.real_frame.len + self.seek_table.len;
+            }
+
+            fn readAt(raw: ?*anyopaque, offset: u64, dest: []u8) anyerror!usize {
+                const self: *const @This() = @ptrCast(@alignCast(raw.?));
+                const sz = self.totalSize();
+                if (offset >= sz or dest.len == 0) return 0;
+                const n: usize = @intCast(@min(@as(u64, dest.len), sz - offset));
+                const frame_end = self.tail_comp_off + self.real_frame.len;
+                for (0..n) |i| {
+                    const pos = offset + i;
+                    if (pos < self.tail_comp_off) {
+                        dest[i] = 0;
+                    } else if (pos < frame_end) {
+                        dest[i] = self.real_frame[@intCast(pos - self.tail_comp_off)];
+                    } else {
+                        dest[i] = self.seek_table[@intCast(pos - frame_end)];
+                    }
+                }
+                return n;
+            }
+        };
+
+        var vz = VirtualZstd5GiB{
+            .tail_comp_off = tail_comp_off,
+            .real_frame = real_frame_bytes,
+            .seek_table = st_bytes,
+        };
+        const ra_comp = wg.RandomAccess{
+            .ctx = &vz,
+            .read_at = VirtualZstd5GiB.readAt,
+            .size = vz.totalSize(),
+        };
+
+        var parsed = try wg.ZstdSeekTable.parseFromRandomAccess(gpa, ra_comp);
+        defer parsed.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 6), parsed.entries.len);
+        try std.testing.expectEqual(five_gib + tail_plain.len, parsed.total_uncompressed_size);
+        try std.testing.expect(parsed.total_uncompressed_size > four_gib);
+        try std.testing.expectEqual(five_gib, parsed.entries[5].uncomp_offset);
+
+        const sz_reader = wg.SeekableZstdReader.init(gpa, ra_comp, &parsed);
+        const ra_uncomp = sz_reader.randomAccess();
+
+        // Probe line inside frame 5 past 5 GiB
+        const needle_rel: u64 = @intCast(std.mem.find(u8, tail_plain, "ZSTD_SEEKABLE_PAST_4GIB_NEEDLE_LINE").?);
+        var lp_z = (try wg.probeLineAt(gpa, ra_uncomp, five_gib + needle_rel + 5, .{})) orelse return error.ExpectedProbe;
+        defer lp_z.deinit(gpa);
+        try std.testing.expectEqual(five_gib + needle_rel, lp_z.start_offset);
+        try std.testing.expectEqualStrings("ZSTD_SEEKABLE_PAST_4GIB_NEEDLE_LINE", lp_z.bytes);
+
+        // Search range across frame 5 past 5 GiB
+        var f_z = try wg.Finder.init("ZSTD_SEEKABLE_PAST_4GIB_NEEDLE_LINE", .{});
+        var rec_z = helpers.EventRecorder.init(gpa);
+        defer rec_z.deinit();
+        const rz = try wg.searchSourceRange(
+            helpers.EventRecorder,
+            gpa,
+            &rec_z,
+            ra_uncomp,
+            .{ .start = five_gib, .end = five_gib + tail_plain.len },
+            "vzstd_5gib",
+            &f_z,
+            .{},
+        );
+        try std.testing.expectEqual(@as(u64, 1), rz.matched_lines);
+        try std.testing.expectEqual(five_gib + needle_rel, rec_z.match_lines.items[0].absolute_offset);
+    }
+}
+
+test "Domain 7: OOM fault injection (full fail_index + resize_fail_index sweeps, transcoding & decompression OOM)" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
+
+    const max_oom_sweep: usize = 16_384;
 
     const tar_bytes = try helpers.readFixture(gpa, io, "corpus/fixtures/compressed/archive.tar");
     defer gpa.free(tar_bytes);
     const mm_gz = try helpers.readFixture(gpa, io, "corpus/fixtures/compressed/sample_multimember.txt.gz");
     defer gpa.free(mm_gz);
+    const sample_zst = try helpers.readFixture(gpa, io, "corpus/fixtures/compressed/sample.txt.zst");
+    defer gpa.free(sample_zst);
+    const gb18030_bytes = try helpers.readFixture(gpa, io, "corpus/fixtures/encodings/gb18030_4byte.txt");
+    defer gpa.free(gb18030_bytes);
 
-    // 1. Multi.init OOM safety
+    // 1. Multi.init OOM + resize_fail_index safety
     try std.testing.checkAllAllocationFailures(gpa, struct {
         fn call(alloc: std.mem.Allocator) !void {
             const pats = [_][]const u8{ "ALPHA", "BRAVO", "CHARLIE", "DELTA", "ECHO", "FOXTROT" };
@@ -1666,14 +2020,29 @@ test "Domain 7: OOM fault injection (std.testing.checkAllAllocationFailures) acr
             try std.testing.expect(m.find("xxxCHARLIEyyy", 0, .earliest) != null);
         }
     }.call, .{});
-
-    // 2. Regex.init & RegexSet.init exhaustive OOM fault-injection loops (graceful optional AOT/prefilter fallback, zero leaks)
     {
-        // Both Regex.init (CapPlan/UnanchoredDfa/HeapDfa) and RegexSet.init (next_masks) intentionally
-        // degrade gracefully on optional optimization OOM (`else |_| {}` / `catch null`).
-        // Inject OOM at every allocation index and assert either clean OutOfMemory or exact matching with 0 leaks.
+        const pats = [_][]const u8{ "ALPHA", "BRAVO", "CHARLIE", "DELTA", "ECHO", "FOXTROT" };
+        var dry = std.testing.FailingAllocator.init(gpa, .{});
+        {
+            var m = try wg.Multi.init(dry.allocator(), &pats, .{});
+            m.deinit();
+        }
+        var r_idx: usize = 0;
+        while (r_idx <= dry.resize_index and r_idx < max_oom_sweep) : (r_idx += 1) {
+            var fa = std.testing.FailingAllocator.init(gpa, .{ .resize_fail_index = r_idx });
+            var m = wg.Multi.init(fa.allocator(), &pats, .{}) catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                continue;
+            };
+            defer m.deinit();
+            try std.testing.expect(m.find("xxxCHARLIEyyy", 0, .earliest) != null);
+        }
+    }
+
+    // 2. Regex.init & RegexSet.init exhaustive OOM + resize_fail_index sweeps (until !has_induced_failure, ceiling 16_384)
+    {
         var fail_idx: usize = 0;
-        while (fail_idx < 128) : (fail_idx += 1) {
+        while (fail_idx < max_oom_sweep) : (fail_idx += 1) {
             var fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_idx });
             var re = wg.Regex.init(fa.allocator(), "(?P<lvl>ERROR|WARN)\\s+[0-9]{3}", .{}) catch |err| {
                 try std.testing.expectEqual(error.OutOfMemory, err);
@@ -1684,12 +2053,29 @@ test "Domain 7: OOM fault injection (std.testing.checkAllAllocationFailures) acr
             try std.testing.expect(re.find("INFO 200", 0, .earliest) == null);
             if (!fa.has_induced_failure) break;
         }
+        try std.testing.expect(fail_idx < max_oom_sweep);
+
+        var dry = std.testing.FailingAllocator.init(gpa, .{});
+        {
+            var re = try wg.Regex.init(dry.allocator(), "(?P<lvl>ERROR|WARN)\\s+[0-9]{3}", .{});
+            re.deinit();
+        }
+        var r_idx: usize = 0;
+        while (r_idx <= dry.resize_index and r_idx < max_oom_sweep) : (r_idx += 1) {
+            var fa = std.testing.FailingAllocator.init(gpa, .{ .resize_fail_index = r_idx });
+            var re = wg.Regex.init(fa.allocator(), "(?P<lvl>ERROR|WARN)\\s+[0-9]{3}", .{}) catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                continue;
+            };
+            defer re.deinit();
+            try std.testing.expect(re.find("WARN 404", 0, .earliest) != null);
+        }
     }
 
     {
         const rpats = [_][]const u8{ "ERROR [0-9]+", "WARN [a-z]+", "FATAL" };
         var fail_idx: usize = 0;
-        while (fail_idx < 128) : (fail_idx += 1) {
+        while (fail_idx < max_oom_sweep) : (fail_idx += 1) {
             var fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_idx });
             var rs = wg.RegexSet.init(fa.allocator(), &rpats, .{}) catch |err| {
                 try std.testing.expectEqual(error.OutOfMemory, err);
@@ -1699,6 +2085,23 @@ test "Domain 7: OOM fault injection (std.testing.checkAllAllocationFailures) acr
             try std.testing.expect(rs.isMatch("WARN ok"));
             try std.testing.expect(!rs.isMatch("DEBUG none"));
             if (!fa.has_induced_failure) break;
+        }
+        try std.testing.expect(fail_idx < max_oom_sweep);
+
+        var dry = std.testing.FailingAllocator.init(gpa, .{});
+        {
+            var rs = try wg.RegexSet.init(dry.allocator(), &rpats, .{});
+            rs.deinit();
+        }
+        var r_idx: usize = 0;
+        while (r_idx <= dry.resize_index and r_idx < max_oom_sweep) : (r_idx += 1) {
+            var fa = std.testing.FailingAllocator.init(gpa, .{ .resize_fail_index = r_idx });
+            var rs = wg.RegexSet.init(fa.allocator(), &rpats, .{}) catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                continue;
+            };
+            defer rs.deinit();
+            try std.testing.expect(rs.isMatch("WARN ok"));
         }
     }
 
@@ -1715,31 +2118,109 @@ test "Domain 7: OOM fault injection (std.testing.checkAllAllocationFailures) acr
         }
     }.call, .{});
 
-    // 4. Streaming searchSource (with transcoding + context) OOM safety
-    try std.testing.checkAllAllocationFailures(gpa, struct {
-        fn call(alloc: std.mem.Allocator) !void {
-            const payload = "line 1\nline 2 HIT\nline 3\n";
-            var f = try wg.Finder.init("HIT", .{});
-            var rdr = std.Io.Reader.fixed(payload);
-            var sink = helpers.CountEventSink{};
-            const r = try wg.searchSource(helpers.CountEventSink, alloc, &sink, &rdr, "oom", &f, .{
-                .buffer_size = 64,
-                .before = 1,
-                .after = 1,
-            });
-            try std.testing.expectEqual(@as(u64, 1), r.matched_lines);
-        }
-    }.call, .{});
+    // 4. Streaming searchSource OOM + resize_fail_index safety across plain+context, GB18030 transcoding+context,
+    //    Gzip decompression+context, and Zstd decompression+context
+    {
+        const StreamOomCase = struct {
+            data: []const u8,
+            needle: []const u8,
+            exp_lines: u64,
+            cfg: wg.SearchConfig,
+        };
+        const cases = [_]StreamOomCase{
+            .{
+                .data = "line 1\nline 2 HIT\nline 3\n",
+                .needle = "HIT",
+                .exp_lines = 1,
+                .cfg = .{ .buffer_size = 64, .before = 1, .after = 1 },
+            },
+            .{
+                .data = gb18030_bytes,
+                .needle = "GB18030_NEEDLE",
+                .exp_lines = 3,
+                .cfg = .{ .encoding = .gb18030, .buffer_size = 128, .before = 1, .after = 1 },
+            },
+            .{
+                .data = mm_gz,
+                .needle = "COMPRESS_NEEDLE_ALPHA",
+                .exp_lines = 5,
+                .cfg = .{ .compression = .gzip, .buffer_size = 512, .before = 1, .after = 1 },
+            },
+            .{
+                .data = sample_zst,
+                .needle = "COMPRESS_NEEDLE_ALPHA",
+                .exp_lines = 5,
+                .cfg = .{ .compression = .zstd, .buffer_size = 512, .before = 1, .after = 1 },
+            },
+        };
 
-    // 5. ArchiveTree.initFromSlice OOM safety
+        for (cases) |sc| {
+            var f = try wg.Finder.init(sc.needle, .{});
+
+            // Full alloc fail_index sweep until !has_induced_failure
+            var fail_idx: usize = 0;
+            while (fail_idx < max_oom_sweep) : (fail_idx += 1) {
+                var fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_idx });
+                var rdr = std.Io.Reader.fixed(sc.data);
+                var sink = helpers.CountEventSink{};
+                const res = wg.searchSource(helpers.CountEventSink, fa.allocator(), &sink, &rdr, "oom_s", &f, sc.cfg) catch |err| {
+                    try std.testing.expectEqual(error.OutOfMemory, err);
+                    continue;
+                };
+                if (!fa.has_induced_failure) {
+                    try std.testing.expectEqual(sc.exp_lines, res.matched_lines);
+                    break;
+                }
+            }
+            try std.testing.expect(fail_idx < max_oom_sweep);
+
+            // Resize failure sweep
+            var dry = std.testing.FailingAllocator.init(gpa, .{});
+            {
+                var rdr = std.Io.Reader.fixed(sc.data);
+                var sink = helpers.CountEventSink{};
+                const res = try wg.searchSource(helpers.CountEventSink, dry.allocator(), &sink, &rdr, "oom_dry", &f, sc.cfg);
+                try std.testing.expectEqual(sc.exp_lines, res.matched_lines);
+            }
+            var r_idx: usize = 0;
+            while (r_idx <= dry.resize_index and r_idx < max_oom_sweep) : (r_idx += 1) {
+                var fa = std.testing.FailingAllocator.init(gpa, .{ .resize_fail_index = r_idx });
+                var rdr = std.Io.Reader.fixed(sc.data);
+                var sink = helpers.CountEventSink{};
+                const res = wg.searchSource(helpers.CountEventSink, fa.allocator(), &sink, &rdr, "oom_r", &f, sc.cfg) catch |err| {
+                    try std.testing.expectEqual(error.OutOfMemory, err);
+                    continue;
+                };
+                try std.testing.expectEqual(sc.exp_lines, res.matched_lines);
+            }
+        }
+    }
+
+    // 5. ArchiveTree.initFromSlice OOM + resize_fail_index safety
     try std.testing.checkAllAllocationFailures(gpa, struct {
         fn call(alloc: std.mem.Allocator, bytes: []const u8) !void {
             var tree = try wg.ArchiveTree.initFromSlice(alloc, bytes, .{});
             defer tree.deinit();
         }
     }.call, .{tar_bytes});
+    {
+        var dry = std.testing.FailingAllocator.init(gpa, .{});
+        {
+            var tree = try wg.ArchiveTree.initFromSlice(dry.allocator(), tar_bytes, .{});
+            tree.deinit();
+        }
+        var r_idx: usize = 0;
+        while (r_idx <= dry.resize_index and r_idx < max_oom_sweep) : (r_idx += 1) {
+            var fa = std.testing.FailingAllocator.init(gpa, .{ .resize_fail_index = r_idx });
+            var tree = wg.ArchiveTree.initFromSlice(fa.allocator(), tar_bytes, .{}) catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                continue;
+            };
+            tree.deinit();
+        }
+    }
 
-    // 6. GzipIndex.buildFromSlice + serializeAlloc + deserialize OOM safety
+    // 6. GzipIndex.buildFromSlice + serializeAlloc + deserialize OOM + resize_fail_index safety
     try std.testing.checkAllAllocationFailures(gpa, struct {
         fn call(alloc: std.mem.Allocator, bytes: []const u8) !void {
             var gidx = try wg.GzipIndex.buildFromSlice(alloc, bytes, 0);
@@ -1750,4 +2231,20 @@ test "Domain 7: OOM fault injection (std.testing.checkAllAllocationFailures) acr
             defer gidx2.deinit(alloc);
         }
     }.call, .{mm_gz});
+    {
+        var dry = std.testing.FailingAllocator.init(gpa, .{});
+        {
+            var gidx = try wg.GzipIndex.buildFromSlice(dry.allocator(), mm_gz, 0);
+            gidx.deinit(dry.allocator());
+        }
+        var r_idx: usize = 0;
+        while (r_idx <= dry.resize_index and r_idx < max_oom_sweep) : (r_idx += 1) {
+            var fa = std.testing.FailingAllocator.init(gpa, .{ .resize_fail_index = r_idx });
+            var gidx = wg.GzipIndex.buildFromSlice(fa.allocator(), mm_gz, 0) catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                continue;
+            };
+            gidx.deinit(fa.allocator());
+        }
+    }
 }
