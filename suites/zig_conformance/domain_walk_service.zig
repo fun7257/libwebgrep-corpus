@@ -1,19 +1,71 @@
-//! Conformance Tests: Domain 6 (Walk Building Blocks, `searchTree`, Intra-Source Parallel)
-//! and Domain 7 (Service APIs: Chunk-Boundary Invariance, Flow Pause/Resume/SkipTo, ByteRange,
-//! Reverse Search, `probeLine*`, `NgramBloom`, `Scratch` 0-alloc, `AnyMatcher`/`AnyEventSink`, Budgets).
+//! Conformance Tests: Domain 6 (Walk Building Blocks, `walk_tree` & `walk_tree_extended`,
+//! full `TreeConfig`, `walk_file_id` Symlink-Cycle Guard, `Scheduler`/`walk_deque`,
+//! Intra-Source Parallel `searchSourceSliceParallel`/`searchParallelAt`/`searchSourceParallelAt`)
+//! and Domain 7 (8-Way API Equivalence, Chunk-Boundary Invariance across Encodings/Codecs/Context/Multiline,
+//! `Flow` Pause/Resume/SkipTo/Stop, `ByteRange`/`LineNumberMode`/`seek_input`/`read_at`/`stream_offset`,
+//! `live` + `heartbeat`, `progress_interval`, Budgets/`BudgetExceeded`/`BufferLimit`/`DecodeLimit`/`close_input`,
+//! `probeLineAtBuf` Truncation, `AnySink`/`anyVtable` & Legacy Entry Points, `NgramBloom.merge`/CRC32 Corrupt,
+//! Multi-Threaded Shared-Matcher Stress, Live Cross-Thread `CancelToken`, and OOM Fault Injection).
 
+const builtin = @import("builtin");
 const std = @import("std");
 const wg = @import("libwebgrep");
 const helpers = @import("helpers.zig");
 
+/// Collects unique `source_id` strings from `.begin` or `.match` events to verify exact file visitation.
+const SourceSetSink = struct {
+    allocator: std.mem.Allocator,
+    seen_begins: std.StringHashMapUnmanaged(void) = .empty,
+    seen_matches: std.StringHashMapUnmanaged(void) = .empty,
+    match_count: u64 = 0,
+    oom: bool = false,
+
+    fn init(allocator: std.mem.Allocator) SourceSetSink {
+        return .{ .allocator = allocator };
+    }
+
+    fn deinit(self: *SourceSetSink) void {
+        var it1 = self.seen_begins.keyIterator();
+        while (it1.next()) |k| self.allocator.free(k.*);
+        self.seen_begins.deinit(self.allocator);
+        var it2 = self.seen_matches.keyIterator();
+        while (it2.next()) |k| self.allocator.free(k.*);
+        self.seen_matches.deinit(self.allocator);
+    }
+
+    fn addUnique(self: *SourceSetSink, map: *std.StringHashMapUnmanaged(void), key: []const u8) void {
+        if (map.contains(key)) return;
+        const copy = self.allocator.dupe(u8, key) catch {
+            self.oom = true;
+            return;
+        };
+        map.put(self.allocator, copy, {}) catch {
+            self.allocator.free(copy);
+            self.oom = true;
+        };
+    }
+
+    pub fn event(self: *SourceSetSink, ev: wg.Event) wg.Flow {
+        switch (ev) {
+            .begin => |b| self.addUnique(&self.seen_begins, b.source_id),
+            .match => |le| {
+                self.match_count += 1;
+                self.addUnique(&self.seen_matches, le.source_id);
+            },
+            else => {},
+        }
+        return if (self.oom) .stop else .cont;
+    }
+};
+
 // ============================================================================
-// Domain 6: Walk Building Blocks, Virtual Tree Search & Intra-Source Parallel
+// Domain 6: Walk Building Blocks, Virtual Tree Search, Scheduler & Parallel
 // ============================================================================
 
-test "Domain 6: walk_types (172 built-in types), walk_glob, and walk_ignore" {
+test "Domain 6: walk_types (172 built-in types), walk_glob, and layered walk_ignore" {
     const gpa = std.testing.allocator;
 
-    // 1. walk_types: verify exact 172 built-in types, sorted order, key extensions, and custom override
+    // 1. walk_types: exact 172 built-in types, sorted order, key extensions, custom override
     try std.testing.expectEqual(@as(usize, 172), wg.walk_types.builtin.len);
     for (1..wg.walk_types.builtin.len) |i| {
         try std.testing.expect(std.mem.order(u8, wg.walk_types.builtin[i - 1].name, wg.walk_types.builtin[i].name) == .lt);
@@ -59,119 +111,438 @@ test "Domain 6: walk_types (172 built-in types), walk_glob, and walk_ignore" {
         wg.walk_glob.compileGlobs(aa, &.{"aaaaaaaaaa"}, .{ .max_rule_len = 5 }),
     );
 
-    // 3. walk_ignore: compound extensions (*.gen.c, *.local.log), !negation, dir-only, parent dir finality
-    var rules: std.ArrayList(wg.walk_glob.Glob) = .empty;
+    // 3. walk_ignore: compound extensions, !negation, parent/child hierarchy, dir-only finality
+    var parent_rules: std.ArrayList(wg.walk_glob.Glob) = .empty;
     try wg.walk_ignore.parseLayerInto(aa, .{
-        .gitignore = "*.gen.c\n*.local.log\nbuild/\n!build/keep.txt\n*.tmp\n!important.tmp\n",
-    }, .{}, &rules);
-    const set = try wg.walk_ignore.build(aa, gpa, null, 0, "", rules.items);
+        .gitignore = "*.gen.c\n*.local.log\nbuild/\n!build/keep.txt\n*.bak\n",
+    }, .{}, &parent_rules);
+    const parent_set = try wg.walk_ignore.build(aa, gpa, null, 0, "", parent_rules.items);
+
+    var child_rules: std.ArrayList(wg.walk_glob.Glob) = .empty;
+    try wg.walk_ignore.parseLayerInto(aa, .{
+        .gitignore = "!keep.bak\n",
+    }, .{}, &child_rules);
+    const child_set = try wg.walk_ignore.build(aa, gpa, &parent_set, "sub".len, "", child_rules.items);
+
     var scratch: [256]u8 = undefined;
-    try std.testing.expect(wg.walk_ignore.isIgnored(&set, "src/foo.gen.c", false, &scratch));
-    try std.testing.expect(!wg.walk_ignore.isIgnored(&set, "src/foo.c", false, &scratch));
-    try std.testing.expect(wg.walk_ignore.isIgnored(&set, "logs/app.local.log", false, &scratch));
-    try std.testing.expect(wg.walk_ignore.isIgnored(&set, "scratch.tmp", false, &scratch));
-    try std.testing.expect(!wg.walk_ignore.isIgnored(&set, "important.tmp", false, &scratch));
-    // Once parent directory `build/` is ignored, files inside it cannot be re-included!
-    try std.testing.expect(wg.walk_ignore.isIgnored(&set, "build/keep.txt", false, &scratch));
+    try std.testing.expect(wg.walk_ignore.isIgnored(&parent_set, "src/foo.gen.c", false, &scratch));
+    try std.testing.expect(!wg.walk_ignore.isIgnored(&parent_set, "src/foo.c", false, &scratch));
+    try std.testing.expect(wg.walk_ignore.isIgnored(&parent_set, "logs/app.local.log", false, &scratch));
+    // Once parent directory `build/` is ignored, files inside it cannot be re-included
+    try std.testing.expect(wg.walk_ignore.isIgnored(&parent_set, "build/keep.txt", false, &scratch));
+    // Nested child .gitignore `!keep.bak` overrides parent `*.bak` while `drop.bak` remains ignored
+    try std.testing.expect(wg.walk_ignore.isIgnored(&child_set, "sub/drop.bak", false, &scratch));
+    try std.testing.expect(!wg.walk_ignore.isIgnored(&child_set, "sub/keep.bak", false, &scratch));
 }
 
-test "Domain 6: searchTree on in-memory mirror of corpus/fixtures/walk_tree/ (ignore, types, hidden, concurrency)" {
+test "Domain 6: Exact walk_tree (13 visible / 7 ignored) & walk_tree_extended + full TreeConfig options" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    var mem_tree = try helpers.LoadedMemoryTree.loadFromDir(gpa, io, "corpus/fixtures/walk_tree");
-    defer mem_tree.deinit();
+    var ec = try helpers.ExpectedCounts.load(gpa, io);
+    defer ec.deinit();
 
-    var re_any = try wg.Regex.init(gpa, "[A-Za-z0-9_]{3,}", .{});
-    defer re_any.deinit();
+    // ------------------------------------------------------------------------
+    // Part A: Exact ground-truth checks on `corpus/fixtures/walk_tree/`
+    // ------------------------------------------------------------------------
+    {
+        var mem_tree = try helpers.LoadedMemoryTree.loadFromDir(gpa, io, "corpus/fixtures/walk_tree");
+        defer mem_tree.deinit();
 
-    // 1. Default search respecting .gitignore / .ignore / .rgignore and skipping hidden dotfiles
-    var rec_default = helpers.EventRecorder.init(gpa);
-    defer rec_default.deinit();
-    const sum_default = try wg.searchTree(helpers.EventRecorder, gpa, io, &rec_default, mem_tree.source(), "", &re_any, .{
-        .respect_gitignore = true,
-        .respect_ignore = true,
-        .respect_rgignore = true,
-        .hidden = false,
-    });
-    try std.testing.expect(sum_default.searches > 0);
-    try std.testing.expect(sum_default.matches > 0);
+        const exp_vis_cnt = try ec.getU64(&.{ "walk_tree", "visible_default_count" });
+        const exp_needle_cnt = try ec.getU64(&.{ "walk_tree", "needle_in_visible_default" });
+        const exp_vis_files = try ec.getStringSlice(gpa, &.{ "walk_tree", "visible_default_files" });
+        defer gpa.free(exp_vis_files);
+        const exp_ign_files = try ec.getStringSlice(gpa, &.{ "walk_tree", "ignored_files" });
+        defer gpa.free(exp_ign_files);
+        const exp_dotfiles = try ec.getStringSlice(gpa, &.{ "walk_tree", "dotfiles" });
+        defer gpa.free(exp_dotfiles);
 
-    // 2. Disabling ignore & enabling hidden must search >= default files
-    var s_all = helpers.CountEventSink{};
-    const sum_all = try wg.searchTree(helpers.CountEventSink, gpa, io, &s_all, mem_tree.source(), "", &re_any, .{
-        .read_ignore = false,
-        .hidden = true,
-    });
-    try std.testing.expect(sum_all.searches > sum_default.searches);
+        var f_wt = try wg.Finder.init("WALK_TREE_NEEDLE", .{});
+        var sset = SourceSetSink.init(gpa);
+        defer sset.deinit();
+        const sum_def = try wg.searchTree(SourceSetSink, gpa, io, &sset, mem_tree.source(), "", &f_wt, .{
+            .respect_gitignore = true,
+            .respect_ignore = true,
+            .respect_rgignore = true,
+            .hidden = false,
+        });
+        try std.testing.expect(!sset.oom);
+        try std.testing.expectEqual(exp_vis_cnt, sum_def.searches);
+        try std.testing.expectEqual(exp_needle_cnt, sum_def.matches);
+        try std.testing.expectEqual(exp_vis_files.len, sset.seen_begins.count());
 
-    // 3. Type filtering: `-t zig` returns only `.zig` files
-    var rec_zig = helpers.EventRecorder.init(gpa);
-    defer rec_zig.deinit();
-    const sum_zig = try wg.searchTree(helpers.EventRecorder, gpa, io, &rec_zig, mem_tree.source(), "", &re_any, .{
-        .types = &.{"zig"},
-    });
-    try std.testing.expect(sum_zig.searches >= 1);
-    for (rec_zig.match_lines.items) |ev| {
-        try std.testing.expect(std.mem.endsWith(u8, ev.source_id, ".zig"));
+        for (exp_vis_files) |vf| {
+            try std.testing.expect(sset.seen_begins.contains(vf));
+        }
+        for (exp_ign_files) |ig| {
+            try std.testing.expect(!sset.seen_begins.contains(ig));
+        }
+        for (exp_dotfiles) |df| {
+            try std.testing.expect(!sset.seen_begins.contains(df));
+        }
+
+        // Disabling ignore & enabling hidden sees all 13 + 7 + 6 = 26 files
+        var s_all = SourceSetSink.init(gpa);
+        defer s_all.deinit();
+        const sum_all = try wg.searchTree(SourceSetSink, gpa, io, &s_all, mem_tree.source(), "", &f_wt, .{
+            .read_ignore = false,
+            .hidden = true,
+        });
+        try std.testing.expectEqual(@as(u64, exp_vis_files.len + exp_ign_files.len + exp_dotfiles.len), sum_all.searches);
+
+        // types & types_not
+        var s_zig = SourceSetSink.init(gpa);
+        defer s_zig.deinit();
+        const sum_zig = try wg.searchTree(SourceSetSink, gpa, io, &s_zig, mem_tree.source(), "", &f_wt, .{
+            .types = &.{"zig"},
+        });
+        try std.testing.expectEqual(@as(u64, 1), sum_zig.searches);
+        try std.testing.expect(s_zig.seen_begins.contains("main.zig"));
+
+        var s_not = SourceSetSink.init(gpa);
+        defer s_not.deinit();
+        const sum_not = try wg.searchTree(SourceSetSink, gpa, io, &s_not, mem_tree.source(), "", &f_wt, .{
+            .types_not = &.{ "zig", "py", "c" },
+        });
+        try std.testing.expect(!s_not.seen_begins.contains("main.zig"));
+        try std.testing.expect(!s_not.seen_begins.contains("app.py"));
+        try std.testing.expect(!s_not.seen_begins.contains("core.c"));
+        try std.testing.expect(!s_not.seen_begins.contains("core.h"));
+        try std.testing.expectEqual(exp_vis_cnt - 4, sum_not.searches);
+
+        // custom_types, globs, iglobs, ignore_texts, files=true
+        const custom = [_]wg.walk_types.Type{
+            .{ .name = "bakonly", .patterns = &.{"*.bak"} },
+        };
+        var s_ct = SourceSetSink.init(gpa);
+        defer s_ct.deinit();
+        const sum_ct = try wg.searchTree(SourceSetSink, gpa, io, &s_ct, mem_tree.source(), "", &f_wt, .{
+            .custom_types = &custom,
+            .types = &.{"bakonly"},
+        });
+        try std.testing.expectEqual(@as(u64, 1), sum_ct.searches);
+        try std.testing.expect(s_ct.seen_begins.contains("sub/keep.bak"));
+
+        var s_glob = SourceSetSink.init(gpa);
+        defer s_glob.deinit();
+        const sum_glob = try wg.searchTree(SourceSetSink, gpa, io, &s_glob, mem_tree.source(), "", &f_wt, .{
+            .globs = &.{ "*.{c,h,rs}", "!core.h" },
+        });
+        try std.testing.expectEqual(@as(u64, 2), sum_glob.searches);
+        try std.testing.expect(s_glob.seen_begins.contains("core.c"));
+        try std.testing.expect(s_glob.seen_begins.contains("lib.rs"));
+        try std.testing.expect(!s_glob.seen_begins.contains("core.h"));
+
+        var s_iglob = SourceSetSink.init(gpa);
+        defer s_iglob.deinit();
+        const sum_iglob = try wg.searchTree(SourceSetSink, gpa, io, &s_iglob, mem_tree.source(), "", &f_wt, .{
+            .iglobs = &.{ "dockerfile", "makefile" },
+        });
+        try std.testing.expectEqual(@as(u64, 2), sum_iglob.searches);
+        try std.testing.expect(s_iglob.seen_begins.contains("Dockerfile"));
+        try std.testing.expect(s_iglob.seen_begins.contains("Makefile"));
+
+        var s_itxt = SourceSetSink.init(gpa);
+        defer s_itxt.deinit();
+        const sum_itxt = try wg.searchTree(SourceSetSink, gpa, io, &s_itxt, mem_tree.source(), "", &f_wt, .{
+            .ignore_texts = &.{"*.rs\n*.ts\n"},
+        });
+        try std.testing.expectEqual(exp_vis_cnt - 2, sum_itxt.searches);
+        try std.testing.expect(!s_itxt.seen_begins.contains("lib.rs"));
+        try std.testing.expect(!s_itxt.seen_begins.contains("index.ts"));
+
+        // files = true enumerates all 13 visible paths without requiring pattern hits
+        var f_miss = try wg.Finder.init("NEVER_MATCH_ANYTHING_999", .{});
+        var s_files = SourceSetSink.init(gpa);
+        defer s_files.deinit();
+        const sum_files = try wg.searchTree(SourceSetSink, gpa, io, &s_files, mem_tree.source(), "", &f_miss, .{
+            .files = true,
+        });
+        try std.testing.expectEqual(exp_vis_cnt, sum_files.searches);
+        try std.testing.expectEqual(@as(usize, @intCast(exp_vis_cnt)), s_files.seen_begins.count());
+
+        // Multi-threaded searchTree (max_concurrency = 4) parity
+        var s_par = helpers.CountEventSink{};
+        const sum_par = try wg.searchTree(helpers.CountEventSink, gpa, io, &s_par, mem_tree.source(), "", &f_wt, .{
+            .max_concurrency = 4,
+        });
+        try std.testing.expectEqual(sum_def.searches, sum_par.searches);
+        try std.testing.expectEqual(sum_def.matched_lines, sum_par.matched_lines);
+        try std.testing.expectEqual(sum_def.matches, sum_par.matches);
     }
 
-    // 4. Multi-threaded searchTree (max_concurrency = 4) matches serial (max_concurrency = 1) totals
-    var s_par = helpers.CountEventSink{};
-    const sum_par = try wg.searchTree(helpers.CountEventSink, gpa, io, &s_par, mem_tree.source(), "", &re_any, .{
-        .max_concurrency = 4,
-    });
-    try std.testing.expectEqual(sum_default.searches, sum_par.searches);
-    try std.testing.expectEqual(sum_default.matched_lines, sum_par.matched_lines);
-    try std.testing.expectEqual(sum_default.matches, sum_par.matches);
+    // ------------------------------------------------------------------------
+    // Part B: Exact ground-truth & TreeConfig limits on `walk_tree_extended/`
+    // ------------------------------------------------------------------------
+    {
+        var ext_tree = try helpers.LoadedMemoryTree.loadFromDir(gpa, io, "corpus/fixtures/walk_tree_extended");
+        defer ext_tree.deinit();
+
+        const exp_all_cnt = try ec.getU64(&.{ "walk_tree_extended", "visible_default_all_count" });
+        const exp_text_hits = try ec.getU64(&.{ "walk_tree_extended", "needle_in_visible_text_files" });
+        const exp_all_files = try ec.getStringSlice(gpa, &.{ "walk_tree_extended", "visible_default_all_files" });
+        defer gpa.free(exp_all_files);
+        const exp_ign = try ec.getStringSlice(gpa, &.{ "walk_tree_extended", "ignored_files" });
+        defer gpa.free(exp_ign);
+        const exp_hid = try ec.getStringSlice(gpa, &.{ "walk_tree_extended", "hidden_files" });
+        defer gpa.free(exp_hid);
+
+        var f_ext = try wg.Finder.init("WALK_EXT_NEEDLE", .{});
+        var s_ext = SourceSetSink.init(gpa);
+        defer s_ext.deinit();
+        const sum_ext = try wg.searchTree(SourceSetSink, gpa, io, &s_ext, ext_tree.source(), "", &f_ext, .{});
+        try std.testing.expectEqual(exp_all_cnt, sum_ext.searches);
+        try std.testing.expectEqual(exp_all_files.len, s_ext.seen_begins.count());
+
+        for (exp_all_files) |vf| try std.testing.expect(s_ext.seen_begins.contains(vf));
+        for (exp_ign) |ig| try std.testing.expect(!s_ext.seen_begins.contains(ig));
+        for (exp_hid) |hf| try std.testing.expect(!s_ext.seen_begins.contains(hf));
+
+        // Explicit verification of tricky visible paths: spaces, Unicode, anchored/negated/.ignore override
+        try std.testing.expect(s_ext.seen_matches.contains("dir with spaces/file name.txt"));
+        try std.testing.expect(s_ext.seen_matches.contains("unicode_文件.txt"));
+        try std.testing.expect(s_ext.seen_matches.contains("negated_root.ignored_ext"));
+        try std.testing.expect(s_ext.seen_matches.contains("nested/root_only_ignored.txt"));
+        try std.testing.expect(s_ext.seen_matches.contains("unignored_by_dotignore.override_test"));
+        try std.testing.expect(s_ext.seen_matches.contains("deep/a/b/c/d/leaf.txt"));
+        // visible_binary.bin has WALK_EXT_NEEDLE before NUL, so it also matches once under default .quit!
+        try std.testing.expect(sum_ext.matches >= exp_text_hits);
+
+        // max_depth = 3 excludes depth-6 `deep/a/b/c/d/leaf.txt`; max_depth = 8 includes it
+        var s_d3 = SourceSetSink.init(gpa);
+        defer s_d3.deinit();
+        _ = try wg.searchTree(SourceSetSink, gpa, io, &s_d3, ext_tree.source(), "", &f_ext, .{
+            .max_depth = 3,
+        });
+        try std.testing.expect(!s_d3.seen_begins.contains("deep/a/b/c/d/leaf.txt"));
+        try std.testing.expect(s_d3.seen_begins.contains("nested/root_only_ignored.txt"));
+
+        // max_filesize = 1024 skips `big_visible.txt` (11365 bytes): excluded from summary.searches and matches
+        var s_sz = SourceSetSink.init(gpa);
+        defer s_sz.deinit();
+        const sum_sz = try wg.searchTree(SourceSetSink, gpa, io, &s_sz, ext_tree.source(), "", &f_ext, .{
+            .max_filesize = 1024,
+        });
+        try std.testing.expectEqual(exp_all_cnt - 1, sum_sz.searches);
+        try std.testing.expect(!s_sz.seen_matches.contains("big_visible.txt"));
+        try std.testing.expect(s_sz.seen_matches.contains("unicode_文件.txt"));
+
+        // max_entries = 3 caps traversal entries
+        var s_ent = SourceSetSink.init(gpa);
+        defer s_ent.deinit();
+        const sum_ent = try wg.searchTree(SourceSetSink, gpa, io, &s_ent, ext_tree.source(), "", &f_ext, .{
+            .max_entries = 3,
+        });
+        try std.testing.expect(sum_ent.searches <= 3);
+
+        // Parallel searchTree (max_concurrency = 4) parity on walk_tree_extended
+        var s_epar = helpers.CountEventSink{};
+        const sum_epar = try wg.searchTree(helpers.CountEventSink, gpa, io, &s_epar, ext_tree.source(), "", &f_ext, .{
+            .max_concurrency = 4,
+        });
+        try std.testing.expectEqual(sum_ext.searches, sum_epar.searches);
+        try std.testing.expectEqual(sum_ext.matches, sum_epar.matches);
+    }
+
+    // ------------------------------------------------------------------------
+    // Part C: `skip_git = true` vs `skip_git = false` on synthetic in-memory tree
+    // ------------------------------------------------------------------------
+    {
+        const git_cfg_file = wg.source.Node{ .name = "config", .kind = .file, .bytes = "GIT_INTERNAL_NEEDLE\n" };
+        const git_dir = wg.source.Node{ .name = ".git", .kind = .directory, .children = &.{&git_cfg_file} };
+        const app_file = wg.source.Node{ .name = "app.txt", .kind = .file, .bytes = "GIT_INTERNAL_NEEDLE\n" };
+        const root_node = wg.source.Node{ .name = "", .kind = .directory, .children = &.{ &git_dir, &app_file } };
+        var mem = wg.source.Memory{ .root = &root_node };
+
+        var f_git = try wg.Finder.init("GIT_INTERNAL_NEEDLE", .{});
+        var s_skip = SourceSetSink.init(gpa);
+        defer s_skip.deinit();
+        const r_skip = try wg.searchTree(SourceSetSink, gpa, io, &s_skip, mem.source(), "", &f_git, .{
+            .hidden = true,
+            .skip_git = true,
+        });
+        try std.testing.expectEqual(@as(u64, 1), r_skip.searches);
+        try std.testing.expect(!s_skip.seen_begins.contains(".git/config"));
+
+        var s_noskip = SourceSetSink.init(gpa);
+        defer s_noskip.deinit();
+        const r_noskip = try wg.searchTree(SourceSetSink, gpa, io, &s_noskip, mem.source(), "", &f_git, .{
+            .hidden = true,
+            .skip_git = false,
+        });
+        try std.testing.expectEqual(@as(u64, 2), r_noskip.searches);
+        try std.testing.expect(s_noskip.seen_begins.contains(".git/config"));
+    }
 }
 
-test "Domain 6: Intra-source searchSliceParallel & countSliceParallel exact parity with serial" {
+test "Domain 6: Dynamic temp-dir walk_file_id symlink-cycle guard, walk_deque, and Scheduler" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    // Build a deterministic ~2 MiB haystack (exceeds default min_parallel_bytes = 2 * chunk_size)
-    // and also test with small chunk_size so multiple workers definitely engage!
-    const total_lines: usize = 32768;
+    // 1. Dynamic temp-dir symlink-cycle identity guard (cleaned up via defer)
+    if (builtin.os.tag != .windows) {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+
+        try tmp.dir.createDir(io, "sub", .default_dir);
+        try tmp.dir.writeFile(io, .{ .sub_path = "sub/a.txt", .data = "hello" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "sub/b.txt", .data = "world" });
+        try tmp.dir.symLink(io, "..", "sub/loop", .{ .is_directory = true });
+
+        const root_id = try wg.walk_file_id.fromDir(tmp.dir);
+        var sub_dir = try tmp.dir.openDir(io, "sub", .{});
+        defer sub_dir.close(io);
+        const sub_id = try wg.walk_file_id.fromDir(sub_dir);
+        try std.testing.expect(!root_id.eql(sub_id));
+
+        // Opening the symlink cycle `sub/loop` resolves back to `root_id` -> cycle detected!
+        var loop_dir = try tmp.dir.openDir(io, "sub/loop", .{});
+        defer loop_dir.close(io);
+        const loop_id = try wg.walk_file_id.fromDir(loop_dir);
+        try std.testing.expect(root_id.eql(loop_id));
+
+        // File identity equality for same file vs inequality for distinct files
+        const fa1 = try tmp.dir.openFile(io, "sub/a.txt", .{});
+        defer fa1.close(io);
+        const fa2 = try tmp.dir.openFile(io, "sub/a.txt", .{});
+        defer fa2.close(io);
+        const fb = try tmp.dir.openFile(io, "sub/b.txt", .{});
+        defer fb.close(io);
+        try std.testing.expect((try wg.walk_file_id.fromFile(io, fa1)).eql(try wg.walk_file_id.fromFile(io, fa2)));
+        try std.testing.expect(!(try wg.walk_file_id.fromFile(io, fa1)).eql(try wg.walk_file_id.fromFile(io, fb)));
+    }
+
+    // 2. walk_deque Chase-Lev LIFO owner / FIFO stealer + buffer growth (>64 items)
+    {
+        const Item = struct { id: usize };
+        const Q = wg.walk_deque.Deque(Item);
+        var q = try Q.init(gpa, 8);
+        defer q.deinit();
+
+        var items: [128]Item = undefined;
+        for (&items, 0..) |*it, i| {
+            it.* = .{ .id = i };
+            try q.push(it);
+        }
+        // Stealer takes FIFO from top (0, 1, 2)
+        try std.testing.expectEqual(@as(usize, 0), q.steal().?.id);
+        try std.testing.expectEqual(@as(usize, 1), q.steal().?.id);
+        try std.testing.expectEqual(@as(usize, 2), q.steal().?.id);
+        // Owner takes LIFO from bottom (127, 126)
+        try std.testing.expectEqual(@as(usize, 127), q.pop().?.id);
+        try std.testing.expectEqual(@as(usize, 126), q.pop().?.id);
+        var remaining: usize = 0;
+        while (q.pop() != null) remaining += 1;
+        try std.testing.expectEqual(@as(usize, 123), remaining);
+        try std.testing.expect(q.pop() == null);
+        try std.testing.expect(q.steal() == null);
+    }
+
+    // 3. Scheduler: single-worker inline (1T) vs multi-worker work-stealing (4T) + cooperative cancel
+    {
+        const Task = struct { depth: u32, weight: u64 };
+        const Ctx = struct {
+            sum: std.atomic.Value(u64) = .init(0),
+            tasks_run: std.atomic.Value(u64) = .init(0),
+
+            pub fn run(self: *@This(), task: Task, handle: anytype) !void {
+                _ = self.tasks_run.fetchAdd(1, .monotonic);
+                _ = self.sum.fetchAdd(task.weight, .monotonic);
+                if (task.depth > 0 and !handle.isStopped()) {
+                    try handle.spawn(.{ .depth = task.depth - 1, .weight = task.weight + 1 });
+                    try handle.spawn(.{ .depth = task.depth - 1, .weight = task.weight + 2 });
+                }
+            }
+        };
+
+        const S = wg.Scheduler(Task, Ctx);
+        const roots = [_]Task{ .{ .depth = 6, .weight = 1 }, .{ .depth = 6, .weight = 2 } };
+
+        var ctx1 = Ctx{};
+        try S.run(gpa, io, .{ .max_threads = 1 }, &ctx1, &roots);
+
+        var ctx4 = Ctx{};
+        try S.run(gpa, io, .{ .max_threads = 4 }, &ctx4, &roots);
+
+        try std.testing.expectEqual(@as(u64, 2 * ((1 << 7) - 1)), ctx1.tasks_run.load(.acquire));
+        try std.testing.expectEqual(ctx1.tasks_run.load(.acquire), ctx4.tasks_run.load(.acquire));
+        try std.testing.expectEqual(ctx1.sum.load(.acquire), ctx4.sum.load(.acquire));
+
+        // Pre-triggered cancel token skips all work cleanly
+        var cancel = std.atomic.Value(bool).init(true);
+        var ctx_can = Ctx{};
+        try S.run(gpa, io, .{ .max_threads = 4, .cancel = &cancel }, &ctx_can, &roots);
+        try std.testing.expectEqual(@as(u64, 0), ctx_can.tasks_run.load(.acquire));
+    }
+}
+
+test "Domain 6: Intra-source parallel (Finder/Multi/Regex, Slice & RandomAccess, max_count/cancel/max_inflight)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const total_lines: usize = 16384;
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(gpa);
     var line_tmp: [128]u8 = undefined;
     for (0..total_lines) |i| {
         const line = if (i % 137 == 0)
-            try std.fmt.bufPrint(&line_tmp, "line={d:0>6} status=ERROR_SHARD_MATCH payload=alpha_beta_gamma\n", .{i})
+            try std.fmt.bufPrint(&line_tmp, "line={d:0>6} status=ERROR_SHARD_MATCH req=00{x:0>6} payload=alpha_beta\n", .{ i, i })
+        else if (i % 251 == 0)
+            try std.fmt.bufPrint(&line_tmp, "line={d:0>6} status=FATAL_SHARD_ALERT req=00{x:0>6} payload=gamma_delta\n", .{ i, i })
         else
-            try std.fmt.bufPrint(&line_tmp, "line={d:0>6} status=OK_NORMAL_TRAFFIC payload=lorem_ipsum_dolor\n", .{i});
+            try std.fmt.bufPrint(&line_tmp, "line={d:0>6} status=OK_NORMAL_TRAFFIC req=00{x:0>6} payload=lorem_ipsum\n", .{ i, i });
         try buf.appendSlice(gpa, line);
     }
     const hay: []const u8 = buf.items;
+    const ra = wg.RandomAccess.fromSlice(&hay);
 
-    var f = try wg.Finder.init("ERROR_SHARD_MATCH", .{});
     const cfg = wg.SearchConfig{
         .max_source_bytes = 32 * 1024 * 1024,
         .max_request_bytes = 32 * 1024 * 1024,
         .max_output_bytes = 8 * 1024 * 1024,
     };
-
-    var rec_serial = helpers.EventRecorder.init(gpa);
-    defer rec_serial.deinit();
-    const r_serial = try wg.searchSourceSlice(helpers.EventRecorder, &rec_serial, "par", hay, &f, cfg);
-
-    var rec_par = helpers.EventRecorder.init(gpa);
-    defer rec_par.deinit();
     const par_opts = wg.ParallelOptions{
         .workers = 4,
         .chunk_size = 64 * 1024,
         .min_parallel_bytes = 128 * 1024,
+        .max_inflight = 2,
+        .max_buffered_bytes = 256 * 1024,
     };
-    const r_par = try wg.searchSourceSliceParallel(helpers.EventRecorder, gpa, io, &rec_par, "par", hay, &f, cfg, par_opts);
-    const r_cnt = try wg.countSliceParallel(gpa, io, hay, &f, cfg, par_opts);
 
-    try std.testing.expectEqual(r_serial.matched_lines, r_par.matched_lines);
-    try std.testing.expectEqual(r_serial.matches, r_par.matches);
-    try std.testing.expectEqual(r_serial.matched_lines, r_cnt.matched_lines);
-    try helpers.EventRecorder.expectEqualMatches(&rec_serial, &rec_par);
+    var f = try wg.Finder.init("ERROR_SHARD_MATCH", .{});
+    const mpats = [_][]const u8{ "ERROR_SHARD_MATCH", "FATAL_SHARD_ALERT" };
+    var m = try wg.Multi.init(gpa, &mpats, .{});
+    defer m.deinit();
+    var re = try wg.Regex.init(gpa, "(?:ERROR_SHARD_MATCH|FATAL_SHARD_ALERT) req=00[0-9a-f]{6}", .{});
+    defer re.deinit();
 
-    // Also test legacy searchSliceParallel & countParallelAt via RandomAccess
+    // Verify exact serial == searchSourceSliceParallel == searchSourceParallelAt == countSliceParallel == countParallelAt
+    inline for (.{ &f, &m, &re }) |matcher| {
+        var rec_ser = helpers.EventRecorder.init(gpa);
+        defer rec_ser.deinit();
+        const r_ser = try wg.searchSourceSlice(helpers.EventRecorder, &rec_ser, "par", hay, matcher, cfg);
+
+        var rec_sp = helpers.EventRecorder.init(gpa);
+        defer rec_sp.deinit();
+        const r_sp = try wg.searchSourceSliceParallel(helpers.EventRecorder, gpa, io, &rec_sp, "par", hay, matcher, cfg, par_opts);
+
+        var rec_ra = helpers.EventRecorder.init(gpa);
+        defer rec_ra.deinit();
+        const r_ra = try wg.searchSourceParallelAt(helpers.EventRecorder, gpa, io, &rec_ra, ra, "par", matcher, cfg, par_opts);
+
+        const r_cs = try wg.countSliceParallel(gpa, io, hay, matcher, cfg, par_opts);
+        const r_cr = try wg.countParallelAt(gpa, io, ra, matcher, cfg, par_opts);
+
+        try std.testing.expectEqual(r_ser.matched_lines, r_sp.matched_lines);
+        try std.testing.expectEqual(r_ser.matched_lines, r_ra.matched_lines);
+        try std.testing.expectEqual(r_ser.matched_lines, r_cs.matched_lines);
+        try std.testing.expectEqual(r_ser.matched_lines, r_cr.matched_lines);
+        try helpers.EventRecorder.expectEqualStream(&rec_ser, &rec_sp, .{});
+        try helpers.EventRecorder.expectEqualStream(&rec_ser, &rec_ra, .{});
+    }
+
+    // Legacy searchSliceParallel & searchParallelAt ordered byte delivery
     const LegacyCount = struct {
         lines: u64 = 0,
         last_off: u64 = 0,
@@ -183,80 +554,227 @@ test "Domain 6: Intra-source searchSliceParallel & countSliceParallel exact pari
             return true;
         }
     };
-    var lc = LegacyCount{};
-    const r_lpar = try wg.searchSliceParallel(LegacyCount, gpa, io, &lc, hay, "par", &f, cfg, par_opts);
-    try std.testing.expect(lc.ordered);
-    try std.testing.expectEqual(r_serial.matched_lines, lc.lines);
-    try std.testing.expectEqual(r_serial.matched_lines, r_lpar.matched_lines);
+    var lc1 = LegacyCount{};
+    const r_l1 = try wg.searchSliceParallel(LegacyCount, gpa, io, &lc1, hay, "p", &f, cfg, par_opts);
+    var lc2 = LegacyCount{};
+    const r_l2 = try wg.searchParallelAt(LegacyCount, gpa, io, &lc2, ra, "p", &f, cfg, par_opts);
+    try std.testing.expect(lc1.ordered and lc2.ordered);
+    try std.testing.expectEqual(r_l1.matched_lines, r_l2.matched_lines);
+    try std.testing.expectEqual(lc1.lines, lc2.lines);
 
-    const ra = wg.RandomAccess.fromSlice(&hay);
-    const r_ra_cnt = try wg.countParallelAt(gpa, io, ra, &f, cfg, par_opts);
-    try std.testing.expectEqual(r_serial.matched_lines, r_ra_cnt.matched_lines);
+    // Parallel max_count, max_results, and pre-triggered cancel parity
+    {
+        var cfg_mc = cfg;
+        cfg_mc.max_count = 7;
+        var rec_mc_s = helpers.EventRecorder.init(gpa);
+        defer rec_mc_s.deinit();
+        var rec_mc_p = helpers.EventRecorder.init(gpa);
+        defer rec_mc_p.deinit();
+        const rs = try wg.searchSourceSlice(helpers.EventRecorder, &rec_mc_s, "mc", hay, &f, cfg_mc);
+        const rp = try wg.searchSourceSliceParallel(helpers.EventRecorder, gpa, io, &rec_mc_p, "mc", hay, &f, cfg_mc, par_opts);
+        try std.testing.expectEqual(@as(u64, 7), rs.matched_lines);
+        try std.testing.expectEqual(@as(u64, 7), rp.matched_lines);
+        try helpers.EventRecorder.expectEqualMatches(&rec_mc_s, &rec_mc_p);
+
+        var cfg_mr = cfg;
+        cfg_mr.max_results = 5;
+        var rec_mr_p = helpers.EventRecorder.init(gpa);
+        defer rec_mr_p.deinit();
+        const r_mr = try wg.searchSourceParallelAt(helpers.EventRecorder, gpa, io, &rec_mr_p, ra, "mr", &f, cfg_mr, par_opts);
+        try std.testing.expectEqual(wg.LimitHit.max_results, r_mr.limit_hit);
+        try std.testing.expectEqual(@as(u64, 5), r_mr.matched_lines);
+
+        var cancel = std.atomic.Value(bool).init(true);
+        var cfg_can = cfg;
+        cfg_can.cancel = &cancel;
+        var s_can = helpers.CountEventSink{};
+        const r_can = try wg.searchSourceParallelAt(helpers.CountEventSink, gpa, io, &s_can, ra, "can", &f, cfg_can, par_opts);
+        try std.testing.expectEqual(wg.LimitHit.cancelled, r_can.limit_hit);
+        try std.testing.expect(r_can.partial);
+    }
 }
 
 // ============================================================================
-// Domain 7: Service APIs & Multi-Tenant Budgets
+// Domain 7: 8-Way Equivalence, Chunk Invariance, Live/Progress/Budgets/Probe/Bloom/MT/OOM
 // ============================================================================
 
-test "Domain 7: Chunk-boundary split invariance (1B, 7B, 64B, 4 KiB ChunkedReader vs slice)" {
+test "Domain 7: 8-way API equivalence across Finder, Multi, and Regex on real fixtures" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    const utf8_fix = try helpers.readFixture(gpa, io, "corpus/fixtures/encodings/utf8_multilingual.txt");
-    defer gpa.free(utf8_fix);
-    const crlf_fix = try helpers.readFixture(gpa, io, "corpus/fixtures/boundaries/crlf_mixed.txt");
-    defer gpa.free(crlf_fix);
-    const gz_fix = try helpers.readFixture(gpa, io, "corpus/fixtures/compressed/sample.txt.gz");
-    defer gpa.free(gz_fix);
+    var ec = try helpers.ExpectedCounts.load(gpa, io);
+    defer ec.deinit();
+
+    const sample = try helpers.readFixture(gpa, io, "corpus/fixtures/compressed/sample.txt");
+    defer gpa.free(sample);
+    const crlf = try helpers.readFixture(gpa, io, "corpus/fixtures/boundaries/crlf_mixed.txt");
+    defer gpa.free(crlf);
+    const utf8 = try helpers.readFixture(gpa, io, "corpus/fixtures/encodings/utf8_multilingual.txt");
+    defer gpa.free(utf8);
+
+    // 1. Finder on sample.txt
+    {
+        var f = try wg.Finder.init("COMPRESS_NEEDLE_ALPHA", .{});
+        const r = try helpers.assertEightWayEquivalence(gpa, io, sample, &f, .{}, 17);
+        try ec.expectFixtureCount("compressed", "sample.txt", "COMPRESS_NEEDLE_ALPHA", r.matches);
+    }
+
+    // 2. Multi on crlf_mixed.txt
+    {
+        const pats = [_][]const u8{ "BOUNDARY_HIT", "CRLF" };
+        var m = try wg.Multi.init(gpa, &pats, .{});
+        defer m.deinit();
+        const r = try helpers.assertEightWayEquivalence(gpa, io, crlf, &m, .{}, 7);
+        try std.testing.expect(r.matches >= try ec.fixtureCount("boundaries", "crlf_mixed.txt", "BOUNDARY_HIT"));
+    }
+
+    // 3. Regex on utf8_multilingual.txt
+    {
+        var re = try wg.Regex.init(gpa, "(?:caf\u{00E9}|\\p{Han}+)", .{});
+        defer re.deinit();
+        const r = try helpers.assertEightWayEquivalence(gpa, io, utf8, &re, .{}, 11);
+        try std.testing.expect(r.matched_lines >= 4);
+    }
+}
+
+test "Domain 7: Chunk-boundary invariance (1B, 7B, 17B) on UTF-8, GBK, UTF-16LE, .gz, .zst, context, and multiline" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
 
     var re = try wg.Regex.init(gpa, "[A-Za-z]{4,}", .{});
     defer re.deinit();
 
-    // 1. UTF-8 and CRLF slice vs ChunkedReader at 1B, 7B, 64B, 4 KiB
-    for ([_][]const u8{ utf8_fix, crlf_fix }) |payload| {
+    // 1. utf8_chunk_boundary.txt (multibyte UTF-8 straddling 4K/8K/16K/32K/64K) at 7B, 17B, 4096B
+    {
+        const u8cb = try helpers.readFixture(gpa, io, "corpus/fixtures/encodings/utf8_chunk_boundary.txt");
+        defer gpa.free(u8cb);
+        var f_zh = try wg.Finder.init("中文边界", .{});
         var rec_ref = helpers.EventRecorder.init(gpa);
         defer rec_ref.deinit();
-        const r_ref = try wg.searchSourceSlice(helpers.EventRecorder, &rec_ref, "chunk", payload, &re, .{});
+        const r_ref = try wg.searchSourceSlice(helpers.EventRecorder, &rec_ref, "u8cb", u8cb, &f_zh, .{});
+        try std.testing.expectEqual(@as(u64, 5), r_ref.matches);
 
-        for ([_]usize{ 1, 7, 64, 4096 }) |chunk_sz| {
-            var rdr_buf: [64]u8 = undefined;
-            var chunked = helpers.ChunkedReader.init(payload, chunk_sz, &rdr_buf);
+        for ([_]usize{ 17, 4096 }) |csz| {
+            var rbuf: [64]u8 = undefined;
+            var chunked = helpers.ChunkedReader.init(u8cb, csz, &rbuf);
             var rec = helpers.EventRecorder.init(gpa);
             defer rec.deinit();
-            const r_got = try wg.searchSource(helpers.EventRecorder, gpa, &rec, &chunked.interface, "chunk", &re, .{
-                .buffer_size = 512,
+            _ = try wg.searchSource(helpers.EventRecorder, gpa, &rec, &chunked.interface, "u8cb", &f_zh, .{
+                .buffer_size = 4096,
             });
-            try std.testing.expectEqual(r_ref.matched_lines, r_got.matched_lines);
-            try std.testing.expectEqual(r_ref.matches, r_got.matches);
-            try helpers.EventRecorder.expectEqualMatches(&rec_ref, &rec);
+            try helpers.EventRecorder.expectEqualStream(&rec_ref, &rec, .{});
         }
     }
 
-    // 2. Compressed .gz stream split at 7B and 64B boundaries vs full fixed reader
-    {
-        var full_rdr = std.Io.Reader.fixed(gz_fix);
+    // 2. GBK & UTF-16LE BOM split at 1B, 7B, 17B boundaries
+    const enc_cases = [_]struct { path: []const u8, enc: wg.Encoding }{
+        .{ .path = "corpus/fixtures/encodings/gbk_sample.txt", .enc = .gbk },
+        .{ .path = "corpus/fixtures/encodings/utf16le_bom.txt", .enc = .auto },
+    };
+    var f_zh2 = try wg.Finder.init("检索引擎", .{});
+    for (enc_cases) |ecase| {
+        const data = try helpers.readFixture(gpa, io, ecase.path);
+        defer gpa.free(data);
+
         var rec_ref = helpers.EventRecorder.init(gpa);
         defer rec_ref.deinit();
-        const r_ref = try wg.searchSource(helpers.EventRecorder, gpa, &rec_ref, &full_rdr, "gz", &re, .{
+        const r_ref = try wg.searchSourceSlice(helpers.EventRecorder, &rec_ref, ecase.path, data, &f_zh2, .{
+            .encoding = ecase.enc,
+            .allocator = gpa,
+        });
+        try std.testing.expectEqual(@as(u64, 4), r_ref.matches);
+
+        for ([_]usize{ 1, 7, 17 }) |csz| {
+            var rbuf: [32]u8 = undefined;
+            var chunked = helpers.ChunkedReader.init(data, csz, &rbuf);
+            var rec = helpers.EventRecorder.init(gpa);
+            defer rec.deinit();
+            _ = try wg.searchSource(helpers.EventRecorder, gpa, &rec, &chunked.interface, ecase.path, &f_zh2, .{
+                .encoding = ecase.enc,
+                .buffer_size = 128,
+            });
+            try helpers.EventRecorder.expectEqualStream(&rec_ref, &rec, .{});
+        }
+    }
+
+    // 3. Compressed .gz and .zst split at 7B and 17B boundaries
+    for ([_][]const u8{
+        "corpus/fixtures/compressed/sample.txt.gz",
+        "corpus/fixtures/compressed/sample.txt.zst",
+    }) |cpath| {
+        const comp = try helpers.readFixture(gpa, io, cpath);
+        defer gpa.free(comp);
+
+        var full_rdr = std.Io.Reader.fixed(comp);
+        var rec_ref = helpers.EventRecorder.init(gpa);
+        defer rec_ref.deinit();
+        _ = try wg.searchSource(helpers.EventRecorder, gpa, &rec_ref, &full_rdr, cpath, &re, .{
             .compression = .auto,
         });
 
-        for ([_]usize{ 7, 64, 4096 }) |chunk_sz| {
-            var rdr_buf: [64]u8 = undefined;
-            var chunked = helpers.ChunkedReader.init(gz_fix, chunk_sz, &rdr_buf);
+        for ([_]usize{ 7, 17 }) |csz| {
+            var rbuf: [32]u8 = undefined;
+            var chunked = helpers.ChunkedReader.init(comp, csz, &rbuf);
             var rec = helpers.EventRecorder.init(gpa);
             defer rec.deinit();
-            const r_got = try wg.searchSource(helpers.EventRecorder, gpa, &rec, &chunked.interface, "gz", &re, .{
+            _ = try wg.searchSource(helpers.EventRecorder, gpa, &rec, &chunked.interface, cpath, &re, .{
                 .compression = .auto,
                 .buffer_size = 1024,
             });
-            try std.testing.expectEqual(r_ref.matched_lines, r_got.matched_lines);
-            try helpers.EventRecorder.expectEqualMatches(&rec_ref, &rec);
+            try helpers.EventRecorder.expectEqualStream(&rec_ref, &rec, .{ .check_raw_offset = false });
+        }
+    }
+
+    // 4. Context lines (-B 2 -A 2) and Multiline (-U) chunk-boundary invariance at 1B, 7B, 17B
+    {
+        const ml_fix = try helpers.readFixture(gpa, io, "corpus/fixtures/adversarial/multiline_blocks.txt");
+        defer gpa.free(ml_fix);
+
+        // Context (-B 2 -A 2)
+        var f_sw = try wg.Finder.init("SearchWindow", .{});
+        var rec_ctx_ref = helpers.EventRecorder.init(gpa);
+        defer rec_ctx_ref.deinit();
+        _ = try wg.searchSourceSlice(helpers.EventRecorder, &rec_ctx_ref, "ctx", ml_fix, &f_sw, .{
+            .before = 2,
+            .after = 2,
+        });
+        for ([_]usize{ 1, 7, 17 }) |csz| {
+            var rbuf: [32]u8 = undefined;
+            var chunked = helpers.ChunkedReader.init(ml_fix, csz, &rbuf);
+            var rec = helpers.EventRecorder.init(gpa);
+            defer rec.deinit();
+            _ = try wg.searchSource(helpers.EventRecorder, gpa, &rec, &chunked.interface, "ctx", &f_sw, .{
+                .before = 2,
+                .after = 2,
+                .buffer_size = 256,
+            });
+            try helpers.EventRecorder.expectEqualStream(&rec_ctx_ref, &rec, .{});
+        }
+
+        // Multiline (-U)
+        var re_ml = try wg.Regex.init(gpa, "[A-Za-z_][A-Za-z0-9_ ]*\\{\\n[^\\}]*\\}", .{ .multiline = true });
+        defer re_ml.deinit();
+        var rec_ml_ref = helpers.EventRecorder.init(gpa);
+        defer rec_ml_ref.deinit();
+        _ = try wg.searchSourceSlice(helpers.EventRecorder, &rec_ml_ref, "ml", ml_fix, &re_ml, .{
+            .multiline = true,
+        });
+        try std.testing.expect(rec_ml_ref.match_lines.items.len > 0);
+        for ([_]usize{ 1, 7, 17 }) |csz| {
+            var rbuf: [32]u8 = undefined;
+            var chunked = helpers.ChunkedReader.init(ml_fix, csz, &rbuf);
+            var rec = helpers.EventRecorder.init(gpa);
+            defer rec.deinit();
+            _ = try wg.searchSource(helpers.EventRecorder, gpa, &rec, &chunked.interface, "ml", &re_ml, .{
+                .multiline = true,
+                .buffer_size = 512,
+            });
+            try helpers.EventRecorder.expectEqualStream(&rec_ml_ref, &rec, .{});
         }
     }
 }
 
-test "Domain 7: Flow.pause + resumeSourceSlice/resumeSource, Flow.skipTo, ByteRange & LineNumberMode" {
+test "Domain 7: Flow.pause/resume/skipTo/stop, ByteRange, LineNumberMode, seek_input, read_at, stream_offset" {
     const gpa = std.testing.allocator;
 
     const doc =
@@ -270,7 +788,37 @@ test "Domain 7: Flow.pause + resumeSourceSlice/resumeSource, Flow.skipTo, ByteRa
 
     var f = try wg.Finder.init("HIT", .{});
 
-    // 1. Flow.pause + resumeSourceSlice: paginate 1 match at a time; verify begin emitted ONCE
+    // 1. Flow.stop: end emitted once, summary OMITTED (not scanned_all), outcome == .stopped
+    {
+        const StopOnFirst = struct {
+            begins: u64 = 0,
+            matches: u64 = 0,
+            ends: u64 = 0,
+            summaries: u64 = 0,
+            pub fn event(self: *@This(), ev: wg.Event) wg.Flow {
+                switch (ev) {
+                    .begin => self.begins += 1,
+                    .match => {
+                        self.matches += 1;
+                        return .stop;
+                    },
+                    .end => self.ends += 1,
+                    .summary => self.summaries += 1,
+                    else => {},
+                }
+                return .cont;
+            }
+        };
+        var ss = StopOnFirst{};
+        const r = try wg.searchSourceSlice(StopOnFirst, &ss, "stop", doc, &f, .{});
+        try std.testing.expectEqual(wg.Outcome.stopped, r.outcome);
+        try std.testing.expectEqual(@as(u64, 1), ss.begins);
+        try std.testing.expectEqual(@as(u64, 1), ss.matches);
+        try std.testing.expectEqual(@as(u64, 1), ss.ends);
+        try std.testing.expectEqual(@as(u64, 0), ss.summaries);
+    }
+
+    // 2. Flow.pause + resumeSource (over *std.Io.Reader) and Flow.skipTo
     {
         const PauseSink = struct {
             begins: u64 = 0,
@@ -278,7 +826,6 @@ test "Domain 7: Flow.pause + resumeSourceSlice/resumeSource, Flow.skipTo, ByteRa
             summaries: u64 = 0,
             line_nums: [8]u64 = @splat(0),
             count: usize = 0,
-            pause_after_next: bool = true,
 
             pub fn event(self: *@This(), ev: wg.Event) wg.Flow {
                 switch (ev) {
@@ -286,7 +833,7 @@ test "Domain 7: Flow.pause + resumeSourceSlice/resumeSource, Flow.skipTo, ByteRa
                     .match => |le| {
                         self.line_nums[self.count] = le.line_number;
                         self.count += 1;
-                        if (self.pause_after_next) return .pause;
+                        return .pause;
                     },
                     .end => self.ends += 1,
                     .summary => self.summaries += 1,
@@ -297,45 +844,69 @@ test "Domain 7: Flow.pause + resumeSourceSlice/resumeSource, Flow.skipTo, ByteRa
         };
 
         var ps = PauseSink{};
-        var res = try wg.searchSourceSlice(PauseSink, &ps, "p", doc, &f, .{});
+        var rdr1 = std.Io.Reader.fixed(doc);
+        var res = try wg.searchSource(PauseSink, gpa, &ps, &rdr1, "pr", &f, .{});
         try std.testing.expect(res.paused);
-        try std.testing.expectEqual(@as(u64, 1), ps.begins);
         try std.testing.expectEqual(@as(u64, 0), ps.ends);
-
-        var steps: usize = 0;
-        while (res.paused) : (steps += 1) {
-            try std.testing.expect(steps < 10);
-            res = try wg.resumeSourceSlice(PauseSink, &ps, "p", doc, &f, .{}, res);
+        try std.testing.expectEqual(@as(u64, 0), ps.summaries);
+        while (res.paused) {
+            var rdr_next = std.Io.Reader.fixed(doc);
+            res = try wg.resumeSource(PauseSink, gpa, &ps, &rdr_next, "pr", &f, .{}, res);
         }
-        try std.testing.expectEqual(@as(u64, 1), ps.begins); // begin NEVER re-emitted
+        try std.testing.expectEqual(@as(u64, 1), ps.begins);
         try std.testing.expectEqual(@as(u64, 1), ps.ends);
         try std.testing.expectEqual(@as(u64, 1), ps.summaries);
-        try std.testing.expectEqual(@as(usize, 4), ps.count);
         try std.testing.expectEqualSlices(u64, &.{ 2, 4, 6, 7 }, ps.line_nums[0..ps.count]);
-
-        // Also verify resumeSource over *std.Io.Reader
-        var ps_r = PauseSink{};
-        var rdr1 = std.Io.Reader.fixed(doc);
-        var res_r = try wg.searchSource(PauseSink, gpa, &ps_r, &rdr1, "pr", &f, .{});
-        try std.testing.expect(res_r.paused);
-        while (res_r.paused) {
-            var rdr_next = std.Io.Reader.fixed(doc);
-            res_r = try wg.resumeSource(PauseSink, gpa, &ps_r, &rdr_next, "pr", &f, .{}, res_r);
-        }
-        try std.testing.expectEqual(@as(u64, 1), ps_r.begins);
-        try std.testing.expectEqual(@as(usize, 4), ps_r.count);
-        try std.testing.expectEqualSlices(u64, &.{ 2, 4, 6, 7 }, ps_r.line_nums[0..ps_r.count]);
     }
 
-    // 2. Flow.skipTo(offset): after line 2 match, jump directly to line 6 offset -> skips line 4!
+    // 3. seek_input & read_at hooks with byte_range and Flow.skipTo
     {
         const line6_off: u64 = @intCast(std.mem.find(u8, doc, "line 6").?);
+        const SeekState = struct {
+            data: []const u8,
+            pos: usize = 0,
+            seek_calls: usize = 0,
+            last_seek: u64 = 0,
+            interface: std.Io.Reader,
+
+            fn init(data: []const u8, buf: []u8) @This() {
+                return .{
+                    .data = data,
+                    .interface = .{
+                        .vtable = &.{ .stream = stream },
+                        .buffer = buf,
+                        .seek = 0,
+                        .end = 0,
+                    },
+                };
+            }
+
+            fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+                const self: *@This() = @alignCast(@fieldParentPtr("interface", r));
+                if (self.pos >= self.data.len) return error.EndOfStream;
+                const slice = limit.sliceConst(self.data[self.pos..]);
+                const n = try w.write(slice);
+                self.pos += n;
+                return n;
+            }
+
+            fn seekFn(ctx: ?*anyopaque, off: u64) anyerror!void {
+                const self: *@This() = @ptrCast(@alignCast(ctx.?));
+                self.seek_calls += 1;
+                self.last_seek = off;
+                self.pos = @min(@as(usize, @intCast(off)), self.data.len);
+                self.interface.seek = 0;
+                self.interface.end = 0;
+            }
+        };
+
+        var rbuf: [64]u8 = undefined;
+        var seeker = SeekState.init(doc, &rbuf);
         const SkipSink = struct {
             target: u64,
             jumped: bool = false,
             hits: [4]u64 = @splat(0),
             n: usize = 0,
-
             pub fn event(self: *@This(), ev: wg.Event) wg.FlowAction {
                 switch (ev) {
                     .match => |le| {
@@ -352,22 +923,71 @@ test "Domain 7: Flow.pause + resumeSourceSlice/resumeSource, Flow.skipTo, ByteRa
             }
         };
         var ss = SkipSink{ .target = line6_off };
-        const res = try wg.searchSourceSlice(SkipSink, &ss, "skip", doc, &f, .{});
+        const res = try wg.searchSource(SkipSink, gpa, &ss, &seeker.interface, "seek", &f, .{
+            .buffer_size = 32,
+            .seek_input = SeekState.seekFn,
+            .seek_ctx = &seeker,
+        });
         try std.testing.expectEqual(wg.Outcome.complete, res.outcome);
-        try std.testing.expectEqual(@as(usize, 3), ss.n); // lines 2, 6, 7 (skipped line 4)
+        try std.testing.expectEqual(@as(usize, 3), ss.n); // lines 2, 6, 7
         try std.testing.expectEqual(line6_off, ss.hits[1]);
+        try std.testing.expect(seeker.seek_calls >= 1);
+
+        // read_at hook in SearchConfig
+        const ReadAtCtx = struct {
+            data: []const u8,
+            calls: usize = 0,
+            fn readAt(raw: ?*anyopaque, off: u64, out: []u8) anyerror!usize {
+                const self: *@This() = @ptrCast(@alignCast(raw.?));
+                self.calls += 1;
+                if (off >= self.data.len) return 0;
+                const s: usize = @intCast(off);
+                const n = @min(out.len, self.data.len - s);
+                @memcpy(out[0..n], self.data[s .. s + n]);
+                return n;
+            }
+        };
+        var ractx = ReadAtCtx{ .data = doc };
+        var dummy_rdr = std.Io.Reader.fixed("");
+        var rec_ra = helpers.EventRecorder.init(gpa);
+        defer rec_ra.deinit();
+        const r_ra = try wg.searchSource(helpers.EventRecorder, gpa, &rec_ra, &dummy_rdr, "rat", &f, .{
+            .byte_range = .{ .start = line6_off, .end = null },
+            .read_at = ReadAtCtx.readAt,
+            .read_at_ctx = &ractx,
+            .initial_line_number = 6,
+        });
+        try std.testing.expect(ractx.calls >= 1);
+        try std.testing.expectEqual(@as(u64, 2), r_ra.matched_lines);
+        try std.testing.expectEqual(@as(u64, 6), rec_ra.match_lines.items[0].line_number);
+        try std.testing.expectEqual(@as(u64, 7), rec_ra.match_lines.items[1].line_number);
     }
 
-    // 3. ByteRange + range_align_lines + LineNumberMode (.auto / .from_one / .unknown) + initial_line_number
+    // 4. stream_offset + initial_line_number on pre-positioned reader
+    {
+        const line4_off: usize = std.mem.find(u8, doc, "line 4").?;
+        var pre_rdr = std.Io.Reader.fixed(doc[line4_off..]);
+        var rec_so = helpers.EventRecorder.init(gpa);
+        defer rec_so.deinit();
+        const r_so = try wg.searchSource(helpers.EventRecorder, gpa, &rec_so, &pre_rdr, "so", &f, .{
+            .stream_offset = @intCast(line4_off),
+            .initial_line_number = 4,
+        });
+        try std.testing.expectEqual(@as(u64, 3), r_so.matched_lines);
+        try std.testing.expectEqual(@as(u64, 4), rec_so.match_lines.items[0].line_number);
+        try std.testing.expectEqual(@as(u64, @intCast(line4_off)), rec_so.match_lines.items[0].absolute_offset);
+        try std.testing.expectEqual(@as(u64, 6), rec_so.match_lines.items[1].line_number);
+        try std.testing.expectEqual(@as(u64, 7), rec_so.match_lines.items[2].line_number);
+    }
+
+    // 5. ByteRange + range_align_lines + LineNumberMode (.auto / .from_one / .unknown)
     {
         const doc_slice: []const u8 = doc;
         const ra = wg.RandomAccess.fromSlice(&doc_slice);
-        // Pick start in the middle of line 2 and end in the middle of line 6
         const mid_l2: u64 = @intCast(std.mem.find(u8, doc, "HIT one").?);
         const mid_l6: u64 = @intCast(std.mem.find(u8, doc, "HIT three").?);
         const range = wg.ByteRange{ .start = mid_l2, .end = mid_l6 };
 
-        // range_align_lines = true advances start to line 3 and extends end through end of line 6 -> hits line 4 & 6
         var rec_auto = helpers.EventRecorder.init(gpa);
         defer rec_auto.deinit();
         const r_auto = try wg.searchSourceRange(helpers.EventRecorder, gpa, &rec_auto, ra, range, "rng", &f, .{
@@ -378,7 +998,6 @@ test "Domain 7: Flow.pause + resumeSourceSlice/resumeSource, Flow.skipTo, ByteRa
         try std.testing.expect(!rec_auto.match_lines.items[0].line_number_known);
         try std.testing.expectEqual(@as(u64, 0), rec_auto.match_lines.items[0].line_number);
 
-        // .from_one counts relative to aligned start (line 3 -> 1, line 4 -> 2, line 6 -> 4)
         var rec_f1 = helpers.EventRecorder.init(gpa);
         defer rec_f1.deinit();
         _ = try wg.searchSourceRange(helpers.EventRecorder, gpa, &rec_f1, ra, range, "rng", &f, .{
@@ -388,7 +1007,6 @@ test "Domain 7: Flow.pause + resumeSourceSlice/resumeSource, Flow.skipTo, ByteRa
         try std.testing.expect(rec_f1.match_lines.items[0].line_number_known);
         try std.testing.expectEqual(@as(u64, 2), rec_f1.match_lines.items[0].line_number);
 
-        // .unknown suppresses line numbers even when starting at 0
         var rec_unk = helpers.EventRecorder.init(gpa);
         defer rec_unk.deinit();
         _ = try wg.searchSourceRange(helpers.EventRecorder, gpa, &rec_unk, ra, .{ .start = 0, .end = null }, "rng", &f, .{
@@ -398,98 +1016,359 @@ test "Domain 7: Flow.pause + resumeSourceSlice/resumeSource, Flow.skipTo, ByteRa
     }
 }
 
-test "Domain 7: searchReverseSlice/searchReverseAt parity and probeLineSlice/probeLineAt partition invariant" {
+test "Domain 7: live stream + heartbeat + live_closed, progress_interval, budgets, BudgetExceeded/BufferLimit/DecodeLimit, close_input" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    const doc =
-        "row 001 ok\n" ++
-        "row 002 EVENT alpha\n" ++
-        "row 003 ok\n" ++
-        "row 004 EVENT beta\n" ++
-        "row 005 EVENT gamma\n" ++
-        "row 006 ok\n";
+    var f = try wg.Finder.init("HIT", .{});
 
-    var f = try wg.Finder.init("EVENT", .{});
+    // 1. Live stream (`LiveMockReader` + `StepClock`): idle polls emit `heartbeat`, then `live_closed` ends cleanly
+    {
+        var live_closed = std.atomic.Value(bool).init(false);
+        const chunks = [_][]const u8{
+            "event 1 HIT alpha\n",
+            "",
+            "",
+            "event 2 HIT beta\n",
+            "",
+        };
+        var rbuf: [64]u8 = undefined;
+        var live_rdr = helpers.LiveMockReader.init(&chunks, &rbuf, &live_closed, true);
+        var clk = helpers.StepClock{ .ticks = 0, .step_ns = 50_000_000 }; // +50ms per tick
 
-    // Forward reference
-    var rec_fwd = helpers.EventRecorder.init(gpa);
-    defer rec_fwd.deinit();
-    _ = try wg.searchSourceSlice(helpers.EventRecorder, &rec_fwd, "fwd", doc, &f, .{});
-    try std.testing.expectEqual(@as(usize, 3), rec_fwd.match_lines.items.len);
-
-    // Reverse slice & reverse RandomAccess must emit exact reverse order of forward search
-    var rec_rev_s = helpers.EventRecorder.init(gpa);
-    defer rec_rev_s.deinit();
-    _ = try wg.searchSourceReverseSlice(helpers.EventRecorder, &rec_rev_s, "rev_s", doc, &f, .{});
-
-    const doc_slice: []const u8 = doc;
-    const ra = wg.RandomAccess.fromSlice(&doc_slice);
-    var rec_rev_ra = helpers.EventRecorder.init(gpa);
-    defer rec_rev_ra.deinit();
-    _ = try wg.searchSourceReverseAt(helpers.EventRecorder, gpa, &rec_rev_ra, ra, "rev_ra", &f, .{});
-
-    try std.testing.expectEqual(@as(usize, 3), rec_rev_s.match_lines.items.len);
-    try std.testing.expectEqual(@as(usize, 3), rec_rev_ra.match_lines.items.len);
-    for (0..3) |i| {
-        const fwd_item = rec_fwd.match_lines.items[2 - i];
-        try std.testing.expectEqual(fwd_item.absolute_offset, rec_rev_s.match_lines.items[i].absolute_offset);
-        try std.testing.expectEqualStrings(fwd_item.bytes, rec_rev_s.match_lines.items[i].bytes);
-        try std.testing.expectEqual(fwd_item.absolute_offset, rec_rev_ra.match_lines.items[i].absolute_offset);
+        var rec = helpers.EventRecorder.init(gpa);
+        defer rec.deinit();
+        const r = try wg.searchSource(helpers.EventRecorder, gpa, &rec, &live_rdr.interface, "live", &f, .{
+            .live = true,
+            .idle_timeout_ns = 10_000_000, // 10ms
+            .live_closed = &live_closed,
+            .clock = helpers.StepClock.now,
+            .clock_ctx = &clk,
+            .time_budget_ns = 60 * std.time.ns_per_s,
+        });
+        try std.testing.expectEqual(wg.Outcome.complete, r.outcome);
+        try std.testing.expectEqual(@as(u64, 2), r.matched_lines);
+        try std.testing.expect(rec.heartbeat_count >= 1);
+        try std.testing.expect(live_rdr.idle_polls >= 2);
+        try std.testing.expectEqual(@as(u64, 1), rec.end_count);
     }
 
-    // Reverse pagination via max_results + resume_at
-    var rec_p1 = helpers.EventRecorder.init(gpa);
-    defer rec_p1.deinit();
-    const r_p1 = try wg.searchSourceReverseSlice(helpers.EventRecorder, &rec_p1, "rp", doc, &f, .{ .max_results = 2 });
-    try std.testing.expectEqual(@as(u64, 2), r_p1.matched_lines);
-    try std.testing.expect(r_p1.resume_at != null);
-    var rec_p2 = helpers.EventRecorder.init(gpa);
-    defer rec_p2.deinit();
-    const r_p2 = try wg.searchSourceReverseSlice(helpers.EventRecorder, &rec_p2, "rp", doc, &f, .{
-        .byte_range = .{ .start = 0, .end = r_p1.resume_at.? },
-    });
-    try std.testing.expectEqual(@as(u64, 1), r_p2.matched_lines);
-    try std.testing.expectEqualStrings("row 002 EVENT alpha", rec_p2.match_lines.items[0].bytes);
-
-    // probeLineSlice & probeLineAt partition invariant over crlf_mixed.txt
-    const crlf = try helpers.readFixture(gpa, io, "corpus/fixtures/boundaries/crlf_mixed.txt");
-    defer gpa.free(crlf);
-    const crlf_ro: []const u8 = crlf;
-    const ra_crlf = wg.RandomAccess.fromSlice(&crlf_ro);
-
-    var cursor: u64 = 0;
-    while (cursor < crlf.len) {
-        const lp_s = wg.probeLineSlice(crlf, cursor, .{}) orelse return error.ExpectedProbe;
-        try std.testing.expect(lp_s.start_offset <= cursor and cursor < lp_s.raw_end_offset);
-        try std.testing.expectEqual(cursor, lp_s.start_offset);
-
-        var lp_ra = (try wg.probeLineAt(gpa, ra_crlf, cursor, .{})) orelse return error.ExpectedProbe;
-        defer lp_ra.deinit(gpa);
-        try std.testing.expectEqual(lp_s.start_offset, lp_ra.start_offset);
-        try std.testing.expectEqual(lp_s.end_offset, lp_ra.end_offset);
-        try std.testing.expectEqual(lp_s.raw_end_offset, lp_ra.raw_end_offset);
-        try std.testing.expectEqualStrings(lp_s.bytes, lp_ra.bytes);
-
-        // Probe midpoint of the same line -> must return identical start/end/raw_end!
-        const mid = lp_s.start_offset + (lp_s.raw_end_offset - lp_s.start_offset) / 2;
-        const lp_mid = wg.probeLineSlice(crlf, mid, .{}) orelse return error.ExpectedProbe;
-        try std.testing.expectEqual(lp_s.start_offset, lp_mid.start_offset);
-        try std.testing.expectEqual(lp_s.raw_end_offset, lp_mid.raw_end_offset);
-
-        cursor = lp_s.raw_end_offset;
+    // 2. progress_interval monotonicity over sample.txt
+    {
+        const sample = try helpers.readFixture(gpa, io, "corpus/fixtures/compressed/sample.txt");
+        defer gpa.free(sample);
+        var f_sh = try wg.Finder.init("Sherlock Holmes", .{});
+        var rec = helpers.EventRecorder.init(gpa);
+        defer rec.deinit();
+        const r = try wg.searchSourceSlice(helpers.EventRecorder, &rec, "prog", sample, &f_sh, .{
+            .progress_interval = 2048,
+        });
+        try std.testing.expectEqual(@as(u64, 6), r.matches);
+        try std.testing.expect(rec.progress_count >= 4);
+        var prev_b: u64 = 0;
+        for (rec.progress_bytes.items) |pb| {
+            try std.testing.expect(pb >= prev_b);
+            try std.testing.expect(pb <= sample.len);
+            prev_b = pb;
+        }
     }
-    try std.testing.expectEqual(@as(u64, crlf.len), cursor);
+
+    // 3. Budgets: max_source_bytes, max_request_bytes, max_output_bytes, max_results, deadline, cancel, SoftError
+    {
+        const payload =
+            "2026-11-25 INFO req=001 ok\n" ++
+            "2026-11-25 HIT req=002 fail\n" ++
+            "2026-11-25 HIT req=003 fail\n" ++
+            "2026-11-25 HIT req=004 fail\n" ++
+            "2026-11-25 HIT req=005 fail\n";
+
+        // max_request_bytes < max_source_bytes takes precedence -> LimitHit.max_bytes
+        var s_req = helpers.CountEventSink{};
+        const r_req = try wg.searchSourceSlice(helpers.CountEventSink, &s_req, "req", payload, &f, .{
+            .max_source_bytes = 1024,
+            .max_request_bytes = 45,
+        });
+        try std.testing.expectEqual(wg.LimitHit.max_bytes, r_req.limit_hit);
+        try std.testing.expect(r_req.partial);
+
+        // max_output_bytes stops emission once output budget is hit
+        var rec_out = helpers.EventRecorder.init(gpa);
+        defer rec_out.deinit();
+        const r_out = try wg.searchSourceSlice(helpers.EventRecorder, &rec_out, "out", payload, &f, .{
+            .max_output_bytes = 35,
+        });
+        try std.testing.expect(r_out.matched_lines < 4);
+        try std.testing.expect(r_out.partial or r_out.outcome == .stopped);
+
+        // max_results -> LimitHit.max_results + resume_at
+        var s_res = helpers.CountEventSink{};
+        const r_res = try wg.searchSourceSlice(helpers.CountEventSink, &s_res, "mr", payload, &f, .{
+            .max_results = 2,
+        });
+        try std.testing.expectEqual(wg.LimitHit.max_results, r_res.limit_hit);
+        try std.testing.expectEqual(@as(u64, 2), r_res.matched_lines);
+        try std.testing.expect(r_res.resume_at != null);
+
+        // Deterministic StepClock deadline -> LimitHit.deadline
+        var clk = helpers.StepClock{ .ticks = 0, .step_ns = 10_000_000 };
+        var s_dl = helpers.CountEventSink{};
+        const r_dl = try wg.searchSourceSlice(helpers.CountEventSink, &s_dl, "dl", payload, &f, .{
+            .time_budget_ns = 1_000_000,
+            .clock = helpers.StepClock.now,
+            .clock_ctx = &clk,
+        });
+        try std.testing.expectEqual(wg.LimitHit.deadline, r_dl.limit_hit);
+        try std.testing.expect(r_dl.partial);
+
+        // BudgetExceeded & BufferLimit & DecodeLimit errors
+        var s_err = helpers.CountEventSink{};
+        try std.testing.expectError(
+            error.BudgetExceeded,
+            wg.searchSourceSlice(helpers.CountEventSink, &s_err, "be1", payload, &f, .{
+                .max_line_len = std.math.maxInt(usize),
+            }),
+        );
+        try std.testing.expectError(
+            error.BudgetExceeded,
+            wg.searchSourceSlice(helpers.CountEventSink, &s_err, "be2", payload, &f, .{
+                .max_compression_ratio = 0,
+            }),
+        );
+        try std.testing.expectError(
+            error.BufferLimit,
+            wg.searchSourceSlice(helpers.CountEventSink, &s_err, "bl", payload, &f, .{
+                .before = 2,
+                .max_line_len = 1024,
+                .max_before_bytes = 512,
+            }),
+        );
+
+        const gbk = try helpers.readFixture(gpa, io, "corpus/fixtures/encodings/gbk_sample.txt");
+        defer gpa.free(gbk);
+        try std.testing.expectError(
+            error.DecodeLimit,
+            wg.searchSourceSlice(helpers.CountEventSink, &s_err, "dlm", gbk, &f, .{
+                .encoding = .gbk,
+                .allocator = gpa,
+                .max_decode_bytes = 16,
+            }),
+        );
+
+        // close_input callback invoked on max_count, exists, and cancel
+        const CloseTracker = struct {
+            closed: usize = 0,
+            fn close(raw: ?*anyopaque) void {
+                const self: *@This() = @ptrCast(@alignCast(raw.?));
+                self.closed += 1;
+            }
+        };
+        var ct = CloseTracker{};
+        _ = try wg.searchSourceSlice(helpers.CountEventSink, &s_err, "c1", payload, &f, .{
+            .max_count = 1,
+            .close_input = CloseTracker.close,
+            .close_ctx = &ct,
+        });
+        try std.testing.expectEqual(@as(usize, 1), ct.closed);
+
+        _ = try wg.searchSourceSlice(helpers.CountEventSink, &s_err, "c2", payload, &f, .{
+            .exists = true,
+            .close_input = CloseTracker.close,
+            .close_ctx = &ct,
+        });
+        try std.testing.expectEqual(@as(usize, 2), ct.closed);
+
+        var cancel = std.atomic.Value(bool).init(true);
+        _ = try wg.searchSourceSlice(helpers.CountEventSink, &s_err, "c3", payload, &f, .{
+            .cancel = &cancel,
+            .close_input = CloseTracker.close,
+            .close_ctx = &ct,
+        });
+        try std.testing.expectEqual(@as(usize, 3), ct.closed);
+
+        // Upstream read error -> SoftError.read_failed
+        var rbuf: [16]u8 = undefined;
+        var failing = helpers.ChunkedReader.init(payload, 10, &rbuf);
+        failing.fail_at_call = 2;
+        var rec_err = helpers.EventRecorder.init(gpa);
+        defer rec_err.deinit();
+        const r_err = try wg.searchSource(helpers.EventRecorder, gpa, &rec_err, &failing.interface, "err", &f, .{
+            .buffer_size = 16,
+        });
+        try std.testing.expectEqual(@as(?wg.SoftError, .read_failed), r_err.soft_error);
+        try std.testing.expectEqual(@as(u64, 1), rec_err.end_count);
+    }
 }
 
-test "Domain 7: NgramBloom zero-false-negative invariant across Finder/Multi/Regex/RegexSet + Unicode folding" {
+test "Domain 7: probeLineAtBuf zero-alloc truncation, AnySink/anyVtable & legacy entry points, Scratch 0-alloc" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. probeLineAtBuf zero-heap-allocation & truncated_left / truncated_right on long_lines.txt (64 KiB line)
+    {
+        const long_lines = try helpers.readFixture(gpa, io, "corpus/fixtures/boundaries/long_lines.txt");
+        defer gpa.free(long_lines);
+        const long_ro: []const u8 = long_lines;
+        const ra = wg.RandomAccess.fromSlice(&long_ro);
+
+        // Find start of line 2 (the 65,536-byte line)
+        const line2_start: u64 = @intCast(std.mem.findScalar(u8, long_lines, '\n').? + 1);
+        const line2_end: u64 = @intCast(std.mem.findScalarPos(u8, long_lines, @intCast(line2_start), '\n').?);
+        try std.testing.expectEqual(@as(u64, 65536), line2_end - line2_start);
+
+        var stack_buf: [64]u8 = undefined;
+
+        // Near start -> truncated_left == false, truncated_right == true
+        const lp_left = (try wg.probeLineAtBuf(ra, line2_start + 5, &stack_buf, .{})) orelse return error.ExpectedProbe;
+        try std.testing.expect(!lp_left.truncated_left);
+        try std.testing.expect(lp_left.truncated_right);
+        try std.testing.expectEqual(line2_start, lp_left.start_offset);
+        try std.testing.expect(lp_left.start_offset <= line2_start + 5 and line2_start + 5 < lp_left.raw_end_offset);
+
+        // Middle -> truncated_left == true, truncated_right == true
+        const mid = line2_start + 32768;
+        const lp_mid = (try wg.probeLineAtBuf(ra, mid, &stack_buf, .{})) orelse return error.ExpectedProbe;
+        try std.testing.expect(lp_mid.truncated_left);
+        try std.testing.expect(lp_mid.truncated_right);
+        try std.testing.expect(lp_mid.start_offset <= mid and mid < lp_mid.raw_end_offset);
+        try std.testing.expectEqual(@as(usize, 64), lp_mid.bytes.len);
+
+        // Near end -> truncated_left == true, truncated_right == false
+        const near_end = line2_end - 4;
+        const lp_right = (try wg.probeLineAtBuf(ra, near_end, &stack_buf, .{})) orelse return error.ExpectedProbe;
+        try std.testing.expect(lp_right.truncated_left);
+        try std.testing.expect(!lp_right.truncated_right);
+        try std.testing.expectEqual(line2_end, lp_right.end_offset);
+        try std.testing.expect(lp_right.start_offset <= near_end and near_end < lp_right.raw_end_offset);
+
+        // Full partition invariant over crlf_mixed.txt via probeLineSlice & probeLineAtBuf
+        const crlf = try helpers.readFixture(gpa, io, "corpus/fixtures/boundaries/crlf_mixed.txt");
+        defer gpa.free(crlf);
+        const crlf_ro: []const u8 = crlf;
+        const ra_crlf = wg.RandomAccess.fromSlice(&crlf_ro);
+        var line_buf: [256]u8 = undefined;
+        var cursor: u64 = 0;
+        while (cursor < crlf.len) {
+            const lp_s = wg.probeLineSlice(crlf, cursor, .{}) orelse return error.ExpectedProbe;
+            const lp_b = (try wg.probeLineAtBuf(ra_crlf, cursor, &line_buf, .{})) orelse return error.ExpectedProbe;
+            try std.testing.expectEqual(lp_s.start_offset, lp_b.start_offset);
+            try std.testing.expectEqual(lp_s.end_offset, lp_b.end_offset);
+            try std.testing.expectEqual(lp_s.raw_end_offset, lp_b.raw_end_offset);
+            try std.testing.expectEqualStrings(lp_s.bytes, lp_b.bytes);
+            cursor = lp_s.raw_end_offset;
+        }
+        try std.testing.expectEqual(@as(u64, crlf.len), cursor);
+    }
+
+    // 2. AnySink, anyVtable, & all legacy entry points (searchSlice, searchReader, searchRange, searchReverseSlice, searchReverseAt)
+    {
+        const doc =
+            "row 001 ok\n" ++
+            "row 002 EVENT alpha\n" ++
+            "row 003 ok\n" ++
+            "row 004 EVENT beta\n" ++
+            "row 005 EVENT gamma\n" ++
+            "row 006 ok\n";
+        var f = try wg.Finder.init("EVENT", .{});
+
+        const LegacyRec = struct {
+            begins: u64 = 0,
+            finishes: u64 = 0,
+            offsets: [8]u64 = @splat(0),
+            count: usize = 0,
+            pub fn begin(self: *@This(), _: []const u8) bool {
+                self.begins += 1;
+                return true;
+            }
+            pub fn matched(self: *@This(), line: wg.Line) bool {
+                self.offsets[self.count] = line.offset;
+                self.count += 1;
+                return true;
+            }
+            pub fn finish(self: *@This(), _: wg.Result) bool {
+                self.finishes += 1;
+                return true;
+            }
+        };
+
+        const vt = wg.anyVtable(LegacyRec);
+
+        var r1 = LegacyRec{};
+        var as1 = wg.AnySink{ .ctx = &r1, .vtable = &vt };
+        _ = try wg.searchSlice(wg.AnySink, &as1, doc, "s", &f, .{});
+        try std.testing.expectEqual(@as(usize, 3), r1.count);
+        try std.testing.expectEqual(@as(u64, 1), r1.begins);
+        try std.testing.expectEqual(@as(u64, 1), r1.finishes);
+
+        var r2 = LegacyRec{};
+        var as2 = wg.AnySink.init(LegacyRec, &r2);
+        var rdr = std.Io.Reader.fixed(doc);
+        _ = try wg.searchReader(wg.AnySink, gpa, &as2, &rdr, "r", &f, .{});
+        try std.testing.expectEqualSlices(u64, r1.offsets[0..3], r2.offsets[0..3]);
+
+        const doc_ro: []const u8 = doc;
+        const ra = wg.RandomAccess.fromSlice(&doc_ro);
+        var r3 = LegacyRec{};
+        var as3 = wg.AnySink.init(LegacyRec, &r3);
+        _ = try wg.searchRange(wg.AnySink, gpa, &as3, ra, .{ .start = 0, .end = null }, "rng", &f, .{});
+        try std.testing.expectEqualSlices(u64, r1.offsets[0..3], r3.offsets[0..3]);
+
+        var r4 = LegacyRec{};
+        var as4 = wg.AnySink.init(LegacyRec, &r4);
+        _ = try wg.searchReverseSlice(wg.AnySink, &as4, doc, "rs", &f, .{});
+        var r5 = LegacyRec{};
+        var as5 = wg.AnySink.init(LegacyRec, &r5);
+        _ = try wg.searchReverseAt(wg.AnySink, gpa, &as5, ra, "ra", &f, .{});
+        try std.testing.expectEqual(@as(usize, 3), r4.count);
+        try std.testing.expectEqualSlices(u64, r4.offsets[0..3], r5.offsets[0..3]);
+        for (0..3) |i| {
+            try std.testing.expectEqual(r1.offsets[2 - i], r4.offsets[i]);
+        }
+    }
+
+    // 3. Scratch pool zero-allocation steady-state + AnyMatcher/AnyEventSink polymorphism
+    {
+        const payload = "a\nERROR 1\nERROR 2\nERROR 3\nb\n";
+        var f_err = try wg.Finder.init("ERROR", .{});
+        var counting = helpers.CountingAllocator{ .child = gpa };
+        const ca = counting.allocator();
+        var scratch = wg.Scratch.init(ca);
+        defer scratch.deinit();
+
+        var rdr_warm = std.Io.Reader.fixed(payload);
+        var s_warm = helpers.CountEventSink{};
+        _ = try wg.searchSource(helpers.CountEventSink, ca, &s_warm, &rdr_warm, "warm", &f_err, .{
+            .scratch_pool = &scratch,
+            .buffer_size = 4096,
+        });
+
+        counting.resetCounts();
+        for (0..10) |_| {
+            var rdr = std.Io.Reader.fixed(payload);
+            var s = helpers.CountEventSink{};
+            const r = try wg.searchSource(helpers.CountEventSink, ca, &s, &rdr, "steady", &f_err, .{
+                .scratch_pool = &scratch,
+                .buffer_size = 4096,
+            });
+            try std.testing.expectEqual(@as(u64, 3), r.matched_lines);
+        }
+        try std.testing.expectEqual(@as(usize, 0), counting.alloc_calls);
+
+        const any_f = wg.AnyMatcher.init(wg.Finder, &f_err);
+        var rec = helpers.EventRecorder.init(gpa);
+        defer rec.deinit();
+        var any_s = wg.AnyEventSink.init(helpers.EventRecorder, &rec);
+        const r_any = try wg.searchSourceSlice(wg.AnyEventSink, &any_s, "any", payload, any_f, .{});
+        try std.testing.expectEqual(@as(u64, 3), r_any.matched_lines);
+    }
+}
+
+test "Domain 7: NgramBloom zero-FN, merge, IncompatibleConfig, initBorrowed, and CRC32 corruption rejection" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
     const utf8_fix = try helpers.readFixture(gpa, io, "corpus/fixtures/encodings/utf8_multilingual.txt");
     defer gpa.free(utf8_fix);
 
-    // Combine real multilingual fixture + explicit Unicode folding traps
     const extra = "\n2026 WARN \u{212A}elvin_probe \u{017F}ocket_io STRA\u{1E9E}E_ROAD shard_42\n";
     const corpus = try std.mem.concat(gpa, u8, &.{ utf8_fix, extra });
     defer gpa.free(corpus);
@@ -505,7 +1384,7 @@ test "Domain 7: NgramBloom zero-false-negative invariant across Finder/Multi/Reg
         defer bloom.deinit();
         bloom.addSlice(corpus);
 
-        // Streaming chunk writer at 7B boundaries must produce bit-identical Bloom bits
+        // Streaming chunk writer at 7B boundaries -> bit-identical Bloom bits
         var bloom_stream = try wg.NgramBloom.init(gpa, cfg);
         defer bloom_stream.deinit();
         var w = bloom_stream.writer();
@@ -517,14 +1396,57 @@ test "Domain 7: NgramBloom zero-false-negative invariant across Finder/Multi/Reg
         }
         try std.testing.expectEqualSlices(u8, bloom.bits, bloom_stream.bits);
 
-        // CRC32 serialize / deserialize round-trip
+        // Merge two halves (with overlap of ngram_len-1 across split) -> bit-identical to full bloom
+        const mid = corpus.len / 2;
+        var b1 = try wg.NgramBloom.init(gpa, cfg);
+        defer b1.deinit();
+        var b2 = try wg.NgramBloom.init(gpa, cfg);
+        defer b2.deinit();
+        b1.addSlice(corpus[0 .. mid + 2]);
+        b2.addSlice(corpus[mid..]);
+        try b1.merge(&b2);
+        try std.testing.expectEqualSlices(u8, bloom.bits, b1.bits);
+
+        // IncompatibleConfig error when merging mismatched configs
+        var b_diff = try wg.NgramBloom.init(gpa, .{
+            .bit_count = 16384,
+            .num_hashes = 3,
+            .ngram_len = 3,
+            .ascii_lower = ascii_lower,
+        });
+        defer b_diff.deinit();
+        try std.testing.expectError(error.IncompatibleConfig, b1.merge(&b_diff));
+
+        // initBorrowed stack buffer without heap allocation
+        var stack_bits: [4096]u8 = @splat(0);
+        var borrowed = try wg.NgramBloom.initBorrowed(&stack_bits, cfg);
+        borrowed.addSlice(corpus);
+        try std.testing.expectEqualSlices(u8, bloom.bits, borrowed.bits);
+
+        // CRC32 serialize / deserialize round-trip & corruption rejections
         const ser = try bloom.serializeAlloc(gpa);
         defer gpa.free(ser);
         var deser = try wg.NgramBloom.deserialize(gpa, ser);
         defer deser.deinit();
         try std.testing.expectEqualSlices(u8, bloom.bits, deser.bits);
 
-        // 1. Finder (sensitive, ASCII -i, Unicode -i for Kelvin K, long-s ſ, ß/ẞ)
+        try std.testing.expectError(error.CorruptBloom, wg.NgramBloom.deserialize(gpa, ser[0..10]));
+        const bad_magic = try gpa.dupe(u8, ser);
+        defer gpa.free(bad_magic);
+        bad_magic[0] ^= 0xFF;
+        try std.testing.expectError(error.CorruptBloom, wg.NgramBloom.deserialize(gpa, bad_magic));
+
+        const bad_payload = try gpa.dupe(u8, ser);
+        defer gpa.free(bad_payload);
+        bad_payload[24] ^= 0x80;
+        try std.testing.expectError(error.CorruptBloom, wg.NgramBloom.deserialize(gpa, bad_payload));
+
+        const bad_crc = try gpa.dupe(u8, ser);
+        defer gpa.free(bad_crc);
+        bad_crc[bad_crc.len - 1] ^= 0x01;
+        try std.testing.expectError(error.CorruptBloom, wg.NgramBloom.deserialize(gpa, bad_crc));
+
+        // Zero-false-negative invariant across Finder, Multi, Regex, RegexSet + Unicode folding
         const finder_cases = [_]struct { pat: []const u8, opt: wg.FindOptions }{
             .{ .pat = "kelvin_probe", .opt = .{ .case = .insensitive, .unicode_case = true } },
             .{ .pat = "socket_io", .opt = .{ .case = .insensitive, .unicode_case = true } },
@@ -539,180 +1461,293 @@ test "Domain 7: NgramBloom zero-false-negative invariant across Finder/Multi/Reg
             }
         }
 
-        // 2. Multi (Unicode case-folded)
-        {
-            const pats = [_][]const u8{ "nonexistent_aaa", "kelvin_probe", "nonexistent_bbb" };
-            var m = try wg.Multi.init(gpa, &pats, .{ .case = .insensitive, .unicode_case = true });
-            defer m.deinit();
-            try std.testing.expect(m.find(corpus, 0, .earliest) != null);
-            try std.testing.expect(deser.mayContainMulti(&m));
-            try std.testing.expect(deser.mayContainMatcher(&m));
-        }
+        const pats = [_][]const u8{ "nonexistent_aaa", "kelvin_probe", "nonexistent_bbb" };
+        var m = try wg.Multi.init(gpa, &pats, .{ .case = .insensitive, .unicode_case = true });
+        defer m.deinit();
+        try std.testing.expect(deser.mayContainMulti(&m));
 
-        // 3. Regex (required literal + alternation)
-        {
-            var re = try wg.Regex.init(gpa, "shard_[0-9]{2}", .{});
-            defer re.deinit();
-            try std.testing.expect(re.find(corpus, 0, .earliest) != null);
-            try std.testing.expect(deser.mayContainRegex(&re));
-            try std.testing.expect(deser.mayContainMatcher(&re));
-        }
+        var re = try wg.Regex.init(gpa, "shard_[0-9]{2}", .{});
+        defer re.deinit();
+        try std.testing.expect(deser.mayContainRegex(&re));
 
-        // 4. RegexSet
-        {
-            const rpats = [_][]const u8{ "DOES_NOT_EXIST_99", "WARN .*shard_[0-9]{2}" };
-            var rs = try wg.RegexSet.init(gpa, &rpats, .{});
-            defer rs.deinit();
-            try std.testing.expect(rs.isMatch(corpus));
-            try std.testing.expect(deser.mayContainRegexSet(&rs));
-            try std.testing.expect(deser.mayContainMatcher(&rs));
-        }
+        const rpats = [_][]const u8{ "DOES_NOT_EXIST_99", "WARN .*shard_[0-9]{2}" };
+        var rs = try wg.RegexSet.init(gpa, &rpats, .{});
+        defer rs.deinit();
+        try std.testing.expect(deser.mayContainRegexSet(&rs));
 
-        // 5. True negative sanity check on absent sentinel
         const f_absent = try wg.Finder.init("QXJ_IMPOSSIBLE_ABSENT_TOKEN_777123", .{});
         try std.testing.expect(!deser.mayContainFinder(&f_absent));
     }
 }
 
-test "Domain 7: Scratch 0-alloc steady-state, AnyMatcher/AnyEventSink, Pull iterators, and Multi-Tenant Budgets" {
+test "Domain 7: Multi-threaded shared-matcher stress and live cross-thread CancelToken" {
+    if (builtin.single_threaded) return;
+
     const gpa = std.testing.allocator;
+    const io = std.testing.io;
 
-    const payload =
-        "2026-11-25 INFO req=001 ok\n" ++
-        "2026-11-25 ERROR req=002 fail\n" ++
-        "2026-11-25 ERROR req=003 fail\n" ++
-        "2026-11-25 ERROR req=004 fail\n" ++
-        "2026-11-25 INFO req=005 ok\n";
+    const sample = try helpers.readFixture(gpa, io, "corpus/fixtures/compressed/sample.txt");
+    defer gpa.free(sample);
 
-    var f = try wg.Finder.init("ERROR", .{});
-
-    // 1. Scratch pool zero-allocation steady-state verification
+    // 1. Multi-threaded shared-matcher stress (4 threads x 30 iters across Finder, Multi, Regex, RegexSet)
     {
-        var counting = helpers.CountingAllocator{ .child = gpa };
-        const ca = counting.allocator();
-        var scratch = wg.Scratch.init(ca);
-        defer scratch.deinit();
-
-        // Warmup call populates Scratch buffers
-        var rdr_warm = std.Io.Reader.fixed(payload);
-        var s_warm = helpers.CountEventSink{};
-        _ = try wg.searchSource(helpers.CountEventSink, ca, &s_warm, &rdr_warm, "warm", &f, .{
-            .scratch_pool = &scratch,
-            .buffer_size = 4096,
-        });
-
-        // Reset counters and run 10 steady-state streaming searches -> ZERO heap allocations!
-        counting.resetCounts();
-        for (0..10) |_| {
-            var rdr = std.Io.Reader.fixed(payload);
-            var s = helpers.CountEventSink{};
-            const r = try wg.searchSource(helpers.CountEventSink, ca, &s, &rdr, "steady", &f, .{
-                .scratch_pool = &scratch,
-                .buffer_size = 4096,
-            });
-            try std.testing.expectEqual(@as(u64, 3), r.matched_lines);
-        }
-        try std.testing.expectEqual(@as(usize, 0), counting.alloc_calls);
-    }
-
-    // 2. AnyMatcher & AnyEventSink polymorphism parity + SourcePull / ReaderPull
-    {
-        var re = try wg.Regex.init(gpa, "ERROR req=[0-9]{3}", .{});
+        const f = try wg.Finder.init("Sherlock Holmes", .{});
+        const mpats = [_][]const u8{ "Sherlock Holmes", "COMPRESS_NEEDLE_ALPHA", "ERROR [http]" };
+        var m = try wg.Multi.init(gpa, &mpats, .{});
+        defer m.deinit();
+        var re = try wg.Regex.init(gpa, "(?:Sherlock|COMPRESS_NEEDLE_[A-Z]+)", .{});
         defer re.deinit();
+        const rpats = [_][]const u8{ "Sherlock\\s+Holmes", "COMPRESS_NEEDLE_ALPHA", "ERROR\\s+\\[http\\]" };
+        var rs = try wg.RegexSet.init(gpa, &rpats, .{});
+        defer rs.deinit();
 
-        const any_f = wg.AnyMatcher.init(wg.Finder, &f);
-        const any_re = wg.AnyMatcher.init(wg.Regex, &re);
+        // Compute single-threaded reference totals
+        var sf = helpers.CountEventSink{};
+        var sm = helpers.CountEventSink{};
+        var sr = helpers.CountEventSink{};
+        var srs = helpers.CountEventSink{};
+        const exp_f = (try wg.searchSourceSlice(helpers.CountEventSink, &sf, "f", sample, &f, .{})).matches;
+        const exp_m = (try wg.searchSourceSlice(helpers.CountEventSink, &sm, "m", sample, &m, .{})).matches;
+        const exp_r = (try wg.searchSourceSlice(helpers.CountEventSink, &sr, "r", sample, &re, .{})).matches;
+        const exp_rs = (try wg.searchSourceSlice(helpers.CountEventSink, &srs, "rs", sample, &rs, .{})).matched_lines;
 
-        var rec1 = helpers.EventRecorder.init(gpa);
-        defer rec1.deinit();
-        var any_sink1 = wg.AnyEventSink.init(helpers.EventRecorder, &rec1);
-        const r1 = try wg.searchSourceSlice(wg.AnyEventSink, &any_sink1, "any", payload, any_f, .{});
+        const WorkerCtx = struct {
+            hay: []const u8,
+            f: *const wg.Finder,
+            m: *const wg.Multi,
+            re: *const wg.Regex,
+            rs: *const wg.RegexSet,
+            exp_f: u64,
+            exp_m: u64,
+            exp_r: u64,
+            exp_rs: u64,
+            failed: std.atomic.Value(bool) = .init(false),
 
-        var rec2 = helpers.EventRecorder.init(gpa);
-        defer rec2.deinit();
-        var any_sink2 = wg.AnyEventSink.init(helpers.EventRecorder, &rec2);
-        const r2 = try wg.searchSourceSlice(wg.AnyEventSink, &any_sink2, "any", payload, any_re, .{});
-
-        try std.testing.expectEqual(@as(u64, 3), r1.matched_lines);
-        try std.testing.expectEqual(r1.matched_lines, r2.matched_lines);
-
-        // openSourcePull & openReaderPull parity
-        var spull = wg.openSourcePull(gpa, &f, "sp", payload, .{});
-        defer spull.deinit();
-        var pull_matches: u64 = 0;
-        while (try spull.next()) |pev| {
-            if (pev.kind == .match) pull_matches += 1;
-        }
-        try std.testing.expectEqual(@as(u64, 3), pull_matches);
-
-        var rdr = std.Io.Reader.fixed(payload);
-        var rpull = try wg.openReaderPull(gpa, &f, "rp", &rdr, .{});
-        defer rpull.deinit();
-        var rpull_matches: u64 = 0;
-        while (try rpull.next()) |pev| {
-            if (pev.kind == .match) rpull_matches += 1;
-        }
-        try std.testing.expectEqual(@as(u64, 3), rpull_matches);
-    }
-
-    // 3. Multi-tenant budgets: max_source_bytes, max_results, time_budget_ns (clock hook), cancel, SoftError
-    {
-        // max_source_bytes -> LimitHit.max_bytes
-        var s_bytes = helpers.CountEventSink{};
-        const r_bytes = try wg.searchSourceSlice(helpers.CountEventSink, &s_bytes, "b", payload, &f, .{
-            .max_source_bytes = 40,
-        });
-        try std.testing.expectEqual(wg.LimitHit.max_bytes, r_bytes.limit_hit);
-        try std.testing.expect(r_bytes.partial);
-
-        // max_results -> LimitHit.max_results + resume_at populated
-        var s_res = helpers.CountEventSink{};
-        const r_res = try wg.searchSourceSlice(helpers.CountEventSink, &s_res, "r", payload, &f, .{
-            .max_results = 2,
-        });
-        try std.testing.expectEqual(wg.LimitHit.max_results, r_res.limit_hit);
-        try std.testing.expectEqual(@as(u64, 2), r_res.matched_lines);
-        try std.testing.expect(r_res.resume_at != null);
-
-        // CancelToken -> LimitHit.cancelled
-        var cancel = std.atomic.Value(bool).init(true);
-        var s_can = helpers.CountEventSink{};
-        const r_can = try wg.searchSourceSlice(helpers.CountEventSink, &s_can, "c", payload, &f, .{
-            .cancel = &cancel,
-        });
-        try std.testing.expectEqual(wg.LimitHit.cancelled, r_can.limit_hit);
-        try std.testing.expect(r_can.partial);
-
-        // Deterministic clock hook -> LimitHit.deadline
-        const FakeClock = struct {
-            ticks: i128 = 0,
-            fn now(ctx: ?*anyopaque) i128 {
-                const self: *@This() = @ptrCast(@alignCast(ctx.?));
-                const cur = self.ticks;
-                self.ticks += 10_000_000; // +10 ms per tick
-                return cur;
+            fn run(self: *@This()) void {
+                var scratch = wg.Scratch.init(std.heap.page_allocator);
+                defer scratch.deinit();
+                const cfg = wg.SearchConfig{ .scratch_pool = &scratch };
+                for (0..30) |_| {
+                    var s1 = helpers.CountEventSink{};
+                    const r1 = wg.searchSourceSlice(helpers.CountEventSink, &s1, "f", self.hay, self.f, cfg) catch {
+                        self.failed.store(true, .release);
+                        return;
+                    };
+                    var s2 = helpers.CountEventSink{};
+                    const r2 = wg.searchSourceSlice(helpers.CountEventSink, &s2, "m", self.hay, self.m, cfg) catch {
+                        self.failed.store(true, .release);
+                        return;
+                    };
+                    var s3 = helpers.CountEventSink{};
+                    const r3 = wg.searchSourceSlice(helpers.CountEventSink, &s3, "r", self.hay, self.re, cfg) catch {
+                        self.failed.store(true, .release);
+                        return;
+                    };
+                    var s4 = helpers.CountEventSink{};
+                    const r4 = wg.searchSourceSlice(helpers.CountEventSink, &s4, "rs", self.hay, self.rs, cfg) catch {
+                        self.failed.store(true, .release);
+                        return;
+                    };
+                    if (r1.matches != self.exp_f or r2.matches != self.exp_m or r3.matches != self.exp_r or r4.matched_lines != self.exp_rs) {
+                        self.failed.store(true, .release);
+                        return;
+                    }
+                }
             }
         };
-        var clk = FakeClock{};
-        var s_dl = helpers.CountEventSink{};
-        const r_dl = try wg.searchSourceSlice(helpers.CountEventSink, &s_dl, "dl", payload, &f, .{
-            .time_budget_ns = 1_000_000, // 1 ms
-            .clock = FakeClock.now,
-            .clock_ctx = &clk,
-        });
-        try std.testing.expectEqual(wg.LimitHit.deadline, r_dl.limit_hit);
-        try std.testing.expect(r_dl.partial);
 
-        // Upstream read error -> SoftError.read_failed without returning fatal error
-        var rbuf: [16]u8 = undefined;
-        var failing = helpers.ChunkedReader.init(payload, 10, &rbuf);
-        failing.fail_at_call = 2;
-        var rec_err = helpers.EventRecorder.init(gpa);
-        defer rec_err.deinit();
-        const r_err = try wg.searchSource(helpers.EventRecorder, gpa, &rec_err, &failing.interface, "err", &f, .{
-            .buffer_size = 16,
-        });
-        try std.testing.expectEqual(@as(?wg.SoftError, .read_failed), r_err.soft_error);
-        try std.testing.expectEqual(@as(u64, 1), rec_err.end_count);
+        var wctx = WorkerCtx{
+            .hay = sample,
+            .f = &f,
+            .m = &m,
+            .re = &re,
+            .rs = &rs,
+            .exp_f = exp_f,
+            .exp_m = exp_m,
+            .exp_r = exp_r,
+            .exp_rs = exp_rs,
+        };
+        var threads: [4]std.Thread = undefined;
+        for (&threads) |*t| {
+            t.* = try std.Thread.spawn(.{}, WorkerCtx.run, .{&wctx});
+        }
+        for (threads) |t| t.join();
+        try std.testing.expect(!wctx.failed.load(.acquire));
     }
+
+    // 2. Live cross-thread CancelToken: worker actively streams chunks; main thread cancels mid-flight
+    {
+        const InfiniteLineReader = struct {
+            started: *std.atomic.Value(bool),
+            chunks_served: std.atomic.Value(u64) = .init(0),
+            interface: std.Io.Reader,
+
+            fn init(started: *std.atomic.Value(bool), buf: []u8) @This() {
+                return .{
+                    .started = started,
+                    .interface = .{
+                        .vtable = &.{ .stream = stream },
+                        .buffer = buf,
+                        .seek = 0,
+                        .end = 0,
+                    },
+                };
+            }
+
+            fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+                const self: *@This() = @alignCast(@fieldParentPtr("interface", r));
+                const line = "live_cancel_probe_line_without_hit_0123456789abcdef\n";
+                const n = try w.write(limit.sliceConst(line));
+                _ = self.chunks_served.fetchAdd(1, .monotonic);
+                self.started.store(true, .release);
+                std.Thread.yield() catch {};
+                return n;
+            }
+        };
+
+        const CancelWorker = struct {
+            started: std.atomic.Value(bool) = .init(false),
+            cancel: std.atomic.Value(bool) = .init(false),
+            limit_hit: wg.LimitHit = .none,
+            partial: bool = false,
+            err_flag: bool = false,
+
+            fn run(self: *@This()) void {
+                var f_miss = wg.Finder.init("NEVER_APPEARS_LIVE_CANCEL", .{}) catch {
+                    self.err_flag = true;
+                    return;
+                };
+                var rbuf: [128]u8 = undefined;
+                var inf = InfiniteLineReader.init(&self.started, &rbuf);
+                var sink = helpers.CountEventSink{};
+                const res = wg.searchSource(helpers.CountEventSink, std.heap.page_allocator, &sink, &inf.interface, "live_can", &f_miss, .{
+                    .buffer_size = 256,
+                    .max_source_bytes = 64 * 1024 * 1024,
+                    .max_request_bytes = 64 * 1024 * 1024,
+                    .cancel = &self.cancel,
+                }) catch {
+                    self.err_flag = true;
+                    return;
+                };
+                self.limit_hit = res.limit_hit;
+                self.partial = res.partial;
+            }
+        };
+
+        var cw = CancelWorker{};
+        const worker = try std.Thread.spawn(.{}, CancelWorker.run, .{&cw});
+        while (!cw.started.load(.acquire)) {
+            std.Thread.yield() catch {};
+        }
+        cw.cancel.store(true, .release);
+        worker.join();
+
+        try std.testing.expect(!cw.err_flag);
+        try std.testing.expectEqual(wg.LimitHit.cancelled, cw.limit_hit);
+        try std.testing.expect(cw.partial);
+    }
+}
+
+test "Domain 7: OOM fault injection (std.testing.checkAllAllocationFailures) across core engines" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const tar_bytes = try helpers.readFixture(gpa, io, "corpus/fixtures/compressed/archive.tar");
+    defer gpa.free(tar_bytes);
+    const mm_gz = try helpers.readFixture(gpa, io, "corpus/fixtures/compressed/sample_multimember.txt.gz");
+    defer gpa.free(mm_gz);
+
+    // 1. Multi.init OOM safety
+    try std.testing.checkAllAllocationFailures(gpa, struct {
+        fn call(alloc: std.mem.Allocator) !void {
+            const pats = [_][]const u8{ "ALPHA", "BRAVO", "CHARLIE", "DELTA", "ECHO", "FOXTROT" };
+            var m = try wg.Multi.init(alloc, &pats, .{});
+            defer m.deinit();
+            try std.testing.expect(m.find("xxxCHARLIEyyy", 0, .earliest) != null);
+        }
+    }.call, .{});
+
+    // 2. Regex.init & RegexSet.init exhaustive OOM fault-injection loops (graceful optional AOT/prefilter fallback, zero leaks)
+    {
+        // Both Regex.init (CapPlan/UnanchoredDfa/HeapDfa) and RegexSet.init (next_masks) intentionally
+        // degrade gracefully on optional optimization OOM (`else |_| {}` / `catch null`).
+        // Inject OOM at every allocation index and assert either clean OutOfMemory or exact matching with 0 leaks.
+        var fail_idx: usize = 0;
+        while (fail_idx < 128) : (fail_idx += 1) {
+            var fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_idx });
+            var re = wg.Regex.init(fa.allocator(), "(?P<lvl>ERROR|WARN)\\s+[0-9]{3}", .{}) catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                continue;
+            };
+            defer re.deinit();
+            try std.testing.expect(re.find("WARN 404", 0, .earliest) != null);
+            try std.testing.expect(re.find("INFO 200", 0, .earliest) == null);
+            if (!fa.has_induced_failure) break;
+        }
+    }
+
+    {
+        const rpats = [_][]const u8{ "ERROR [0-9]+", "WARN [a-z]+", "FATAL" };
+        var fail_idx: usize = 0;
+        while (fail_idx < 128) : (fail_idx += 1) {
+            var fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_idx });
+            var rs = wg.RegexSet.init(fa.allocator(), &rpats, .{}) catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                continue;
+            };
+            defer rs.deinit();
+            try std.testing.expect(rs.isMatch("WARN ok"));
+            try std.testing.expect(!rs.isMatch("DEBUG none"));
+            if (!fa.has_induced_failure) break;
+        }
+    }
+
+    // 3. NgramBloom.init + serializeAlloc + deserialize OOM safety
+    try std.testing.checkAllAllocationFailures(gpa, struct {
+        fn call(alloc: std.mem.Allocator) !void {
+            var b = try wg.NgramBloom.init(alloc, .{ .bit_count = 1024, .num_hashes = 3, .ngram_len = 3 });
+            defer b.deinit();
+            b.addSlice("oom_bloom_probe_payload");
+            const ser = try b.serializeAlloc(alloc);
+            defer alloc.free(ser);
+            var b2 = try wg.NgramBloom.deserialize(alloc, ser);
+            defer b2.deinit();
+        }
+    }.call, .{});
+
+    // 4. Streaming searchSource (with transcoding + context) OOM safety
+    try std.testing.checkAllAllocationFailures(gpa, struct {
+        fn call(alloc: std.mem.Allocator) !void {
+            const payload = "line 1\nline 2 HIT\nline 3\n";
+            var f = try wg.Finder.init("HIT", .{});
+            var rdr = std.Io.Reader.fixed(payload);
+            var sink = helpers.CountEventSink{};
+            const r = try wg.searchSource(helpers.CountEventSink, alloc, &sink, &rdr, "oom", &f, .{
+                .buffer_size = 64,
+                .before = 1,
+                .after = 1,
+            });
+            try std.testing.expectEqual(@as(u64, 1), r.matched_lines);
+        }
+    }.call, .{});
+
+    // 5. ArchiveTree.initFromSlice OOM safety
+    try std.testing.checkAllAllocationFailures(gpa, struct {
+        fn call(alloc: std.mem.Allocator, bytes: []const u8) !void {
+            var tree = try wg.ArchiveTree.initFromSlice(alloc, bytes, .{});
+            defer tree.deinit();
+        }
+    }.call, .{tar_bytes});
+
+    // 6. GzipIndex.buildFromSlice + serializeAlloc + deserialize OOM safety
+    try std.testing.checkAllAllocationFailures(gpa, struct {
+        fn call(alloc: std.mem.Allocator, bytes: []const u8) !void {
+            var gidx = try wg.GzipIndex.buildFromSlice(alloc, bytes, 0);
+            defer gidx.deinit(alloc);
+            const ser = try gidx.serializeAlloc(alloc);
+            defer alloc.free(ser);
+            var gidx2 = try wg.GzipIndex.deserialize(alloc, ser);
+            defer gidx2.deinit(alloc);
+        }
+    }.call, .{mm_gz});
 }
