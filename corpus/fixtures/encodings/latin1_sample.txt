@@ -1,0 +1,7 @@
+Le café de la gare servait un éclair chaud près de la façade rénovée.
+LATIN1_MARKER: Le résumé était naïve mais très précis sur l'échelle Ångström.
+Über die Straße ging der ältere Herr mit einem großen Regenschirm.
+El señor explicó que mañana revisará el catálogo técnico en español.
+LATIN1_MARKER: Au café central, le protégé relisait son résumé avec attention.
+Das Büro öffnete pünktlich und prüfte sämtliche Berichte über den Verkehr.
+LATIN1_MARKER: Fin du document ISO-8859-1 avec café, naïve et über.

@@ -1,0 +1,23 @@
+# Zig build caches and outputs
+.zig-cache/
+zig-out/
+
+# Large generated & optional external corpora (reproducible via gen/ & scripts/)
+# Tracked paths: corpus/fixtures/, corpus/manifests/, gen/, suites/, scripts/, docs/
+corpus/generated/
+corpus/external/
+
+# Local benchmark reports and scratch artifacts
+reports/
+
+# Python bytecode & tooling caches
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# Editor / OS temporary files
+*.swp
+*.swo
+*.tmp
+.DS_Store

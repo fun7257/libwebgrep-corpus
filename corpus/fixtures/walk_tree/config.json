@@ -1,0 +1,5 @@
+{
+  "service": "walk-fixture",
+  "marker": "WALK_TREE_NEEDLE",
+  "threads": 4
+}

@@ -1,0 +1,11 @@
+line01 VALID_NEEDLE_OK clean utf8 ascii start
+line02 overlong2=À¯ VALID_NEEDLE_OK after overlong 2-byte
+line03 overlong3=à€¯ end
+line04 overlong4=ð€€¯ end
+line05 truncated2=Â VALID_NEEDLE_OK after truncated 2-byte
+line06 truncated3=ä¸ end
+line07 truncated4=ðŸ˜ end
+line08 lone_cont_a=€ and lone_cont_b=¿ VALID_NEEDLE_OK
+line09 surrogate_hi=í € and surrogate_lo=í¿¿ end
+line10 invalid_fe_ff=þÿ VALID_NEEDLE_OK
+line11 clean utf8 ä¸­æ–‡ VALID_NEEDLE_OK end

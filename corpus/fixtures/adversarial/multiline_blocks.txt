@@ -1,0 +1,49 @@
+// Cross-line C struct definition
+typedef struct wg_stream_state {
+    uint64_t absolute_offset;
+    uint32_t line_number;
+    uint32_t flags;
+    const char *codec_name;
+} wg_stream_state_t;
+
+// Cross-line Zig struct definition
+pub const SearchWindow = struct {
+    start_offset: u64,
+    end_offset: u64,
+    line_count: usize,
+    is_truncated: bool,
+
+    pub fn byteLen(self: SearchWindow) u64 {
+        return self.end_offset - self.start_offset;
+    }
+};
+
+// Cross-line Rust struct definition
+#[derive(Debug, Clone)]
+pub struct CorpusMetrics {
+    pub shannon_h1: f64,
+    pub bigram_h2: f64,
+    pub zstd3_ratio: f64,
+}
+
+Traceback (most recent call last):
+  File "/srv/app/indexer/pipeline.py", line 142, in run_batch
+    result = engine.search_archive(stream, budget)
+  File "/srv/app/indexer/engine.py", line 89, in search_archive
+    raise ValueError("archive compression ratio exceeded limit: 512 > 100")
+ValueError: archive compression ratio exceeded limit: 512 > 100
+
+2025-05-14T09:12:44.102Z ERROR [http-worker-04] Unhandled exception on /api/v2/search
+java.lang.IllegalStateException: Stream cursor desynchronized at offset 65536
+	at org.example.webgrep.StreamDecoder.refill(StreamDecoder.java:214)
+	at org.example.webgrep.LineScanner.nextLine(LineScanner.java:108)
+	at org.example.webgrep.SearchHandler.handle(SearchHandler.java:63)
+Caused by: java.io.EOFException: Unexpected end of ZLIB input stream
+	at java.base/java.util.zip.InflaterInputStream.fill(InflaterInputStream.java:244)
+
+Traceback (most recent call last):
+  File "/srv/app/worker/consumer.py", line 77, in dispatch
+    payload = decoder.decode_gbk(raw_chunk)
+  File "/srv/app/worker/decoder.py", line 31, in decode_gbk
+    raise RuntimeError("truncated multibyte sequence at chunk boundary")
+RuntimeError: truncated multibyte sequence at chunk boundary

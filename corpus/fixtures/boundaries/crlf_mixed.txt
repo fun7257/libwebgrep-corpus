@@ -1,0 +1,7 @@
+BOUNDARY_HIT line 1 ends with CRLF
+line 2 ends with LF
+
+BOUNDARY_HIT line 4 ends with CRLF
+
+BOUNDARY_HIT line 6 ends with LF
+BOUNDARY_HIT line 7 has NO trailing newline

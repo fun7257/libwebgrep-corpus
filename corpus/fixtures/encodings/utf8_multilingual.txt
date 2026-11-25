@@ -1,0 +1,18 @@
+# Multilingual UTF-8 Golden Fixture (English, Chinese, Japanese, Korean, Cyrillic, Greek, Emoji)
+Sherlock Holmes inspected the dossier in London before boarding the midnight express.
+SHERLOCK_UTF8_NEEDLE: English narrative line with standard ASCII tokens and punctuation.
+中文检索测试：分布式文本检索引擎支持多种编码与高性能矢量匹配。
+中文检索测试：在复杂日志与多语言文档中保持精确的词边界和行号计算。
+日本語テスト：高速検索エンジンは正規表現とマルチリテラル検索を線形時間で実行します。
+한국어 검색 테스트: 고성능 텍스트 검색 엔진은 유니코드 경계와 다국어 문서를 정확히 처리합니다.
+Кириллица тест: Привет мир! ПРИВЕТ алгоритм быстрого поиска в больших текстовых корпусах.
+Ελληνικά δοκιμή: Δέλτα και δέλτα — ο αλγόριθμος αναζήτησης λειτουργεί σε γραμμικό χρόνο.
+Emoji surrogate-pair traps: 🔍 search 🚀 fast 🧪 test ⚙️ engine 🌍 global 📊 metrics 🔐 secure.
+Case-folding trap (Kelvin U+212A): temperature measured in Kelvin and Kelvin and kelvin units.
+Case-folding trap (long s U+017F): Conſider every ſearch pattern against standard search rules.
+Case-folding trap (Sharp S ß/ẞ): Die straße in Berlin matches STRASSE and STRAẞE cleanly.
+Case-folding trap (Turkish İ/ı): İstanbul and ıstanbul test dotted and dotless I boundaries.
+Unicode word-boundary traps: café naïve résumé façade éclair über señor 中文词边界 foo_bar alpha_beta.
+Combining mark trap: café vs precomposed café, plus standalone word foo and foo_bar and bar_foo.
+SHERLOCK_UTF8_NEEDLE: Second calibrated marker with café and 中文检索测试 on the same line.
+Final verification line: Kelvin K, long s ſ, straße, STRAẞE, café, naïve, foo_bar, 🔍.

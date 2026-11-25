@@ -1,0 +1,5 @@
+*.gen.c
+*.local.log
+ignored_dir/
+build/
+*.tmp
