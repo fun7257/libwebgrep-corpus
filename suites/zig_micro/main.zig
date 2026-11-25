@@ -1,25 +1,35 @@
 //! Zig In-Process Microbenchmark Suite for `libwebgrep v0.10.1`.
 //!
 //! Adopts BurntSushi `rebar` execution models (`compile`, `oneshot`, `prebuilt`, `grep`,
-//! `count-spans`, `count-captures`) alongside engine-specific benchmarks (`Scratch` 0-alloc
-//! steady-state, `NgramBloom` pre-screening, `AnyMatcher`/`AnyEventSink` polymorphism overhead,
-//! and intra-source parallel scaling via `countSliceParallel` / `searchSourceSliceParallel`).
+//! `count-spans`, `count-captures`, `replace`) alongside engine-specific benchmarks:
+//! - `Multi` 4-tier dispatch (`ByteSet`, `RarePair`, `Teddy`, `AhoCorasick`)
+//! - `RegexSet` scan & multiline (`-U`) cross-line search
+//! - Compression codecs (`.gz`, `.zst`, `.xz`, `.bz2`, `.lz4`)
+//! - Encodings (UTF-8, GBK, GB18030, UTF-16LE, UTF-16BE, Shift_JIS, Windows-1252)
+//! - Archives (`searchArchiveSlice` vs streaming `searchTarStream`, `.tar.gz` & `.zip`)
+//! - Seekable compressed random access (`GzipIndex` / `ZstdSeekTable` `probeLineAt` & range)
+//! - Reverse tail search (`searchSourceReverseSlice`) & zero-alloc `probeLineAtBuf`
+//! - `Scratch` 0-alloc steady-state, `NgramBloom` pre-screening, `AnyMatcher`/`AnyEventSink`
+//! - `SourcePull` / `ReaderPull` iterators
+//! - Intra-source parallel scaling (`countSliceParallel` 1T/2T/4T/8T & `searchSourceSliceParallel` 1T/4T)
 //!
 //! Usage:
 //!   zig build bench-micro -Doptimize=ReleaseFast -- [options]
 //!
 //! Options:
-//!   --quick           Use `corpus/fixtures/` and reduced rounds for fast smoke runs
-//!   --corpus <dir>    Override standard corpus directory (default: `corpus/generated/standard`)
-//!   --filter <substr> Run only benchmarks whose name or model contains `<substr>`
-//!   --rounds <N>      Measured rounds per benchmark (default: 9, or 5 with `--quick`)
-//!   --warmup <N>      Warmup rounds per benchmark (default: 2, or 1 with `--quick`)
-//!   --json            Emit machine-readable JSON instead of Markdown table
+//!   --quick             Use `corpus/fixtures/` and reduced rounds for fast smoke runs
+//!   --corpus <dir>      Override standard corpus directory (default: `corpus/generated/standard`)
+//!   --filter <substr>   Run only benchmarks whose name or model contains `<substr>`
+//!   --rounds <N>        Measured rounds per benchmark (default: 9, or 5 with `--quick`)
+//!   --warmup <N>        Warmup rounds per benchmark (default: 2, or 1 with `--quick`)
+//!   --min-round-ms <F>  Minimum target duration (ms) per timed round for adaptive calibration (default: 2.0)
+//!   --json              Emit machine-readable JSON instead of Markdown table
 
 const std = @import("std");
 const wg = @import("libwebgrep");
 
 const max_corpus_file_bytes: usize = 128 * 1024 * 1024;
+const max_calibrated_iters: usize = 200_000;
 
 const CliOptions = struct {
     quick: bool = false,
@@ -28,6 +38,7 @@ const CliOptions = struct {
     filter: ?[]const u8 = null,
     rounds: usize = 9,
     warmup: usize = 2,
+    min_round_ms: f64 = 2.0,
 };
 
 const Stats = struct {
@@ -45,6 +56,7 @@ const BenchRow = struct {
     name: []const u8,
     bytes: usize,
     matches: u64,
+    inner_iters: usize,
     stats: Stats,
     note: []const u8 = "",
 };
@@ -64,21 +76,58 @@ const BenchSuite = struct {
         return std.mem.find(u8, name, f) != null or std.mem.find(u8, model, f) != null;
     }
 
-    /// Runs `warmup` unmeasured rounds, then `rounds` timed rounds (each repeating `inner_iters`
-    /// times so fast micro-operations stay well above timer resolution).
+    /// Runs adaptive calibration so each timed round stays >= `min_round_ms` (eliminating
+    /// sub-microsecond timer noise), then executes `warmup` unmeasured rounds and `rounds`
+    /// measured rounds.
     fn run(
         self: *BenchSuite,
         model: []const u8,
         name: []const u8,
         bytes_per_iter: usize,
-        inner_iters: usize,
+        min_inner_iters: usize,
         note: []const u8,
         comptime func: anytype,
         ctx: anytype,
     ) !void {
         if (!self.wants(model, name)) return;
 
+        const target_ns: i96 = @intFromFloat(@max(1.0, self.opts.min_round_ms * 1_000_000.0));
+        var inner_iters: usize = @max(@as(usize, 1), min_inner_iters);
         var last_matches: u64 = 0;
+
+        // Adaptive calibration: scale inner_iters up until one round spans >= target_ns
+        if (self.opts.min_round_ms > 0.0) {
+            var cal_pass: usize = 0;
+            while (cal_pass < 4) : (cal_pass += 1) {
+                asm volatile ("" ::: .{ .memory = true });
+                const ct0 = std.Io.Timestamp.now(self.io, .awake);
+                var acc: u64 = 0;
+                var k: usize = 0;
+                while (k < inner_iters) : (k += 1) {
+                    const m = try func(ctx);
+                    acc +%= m;
+                    last_matches = m;
+                }
+                std.mem.doNotOptimizeAway(acc);
+                const ct1 = std.Io.Timestamp.now(self.io, .awake);
+                const dt = @max(@as(i96, 1), ct0.durationTo(ct1).nanoseconds);
+                if (dt >= target_ns or inner_iters >= max_calibrated_iters) break;
+
+                // Multiply conservatively to reach ~1.25x target_ns
+                const target_f = @as(f64, @floatFromInt(target_ns)) * 1.25;
+                const dt_f = @as(f64, @floatFromInt(dt));
+                const scale = @max(2.0, @ceil(target_f / dt_f));
+                const next_f = @as(f64, @floatFromInt(inner_iters)) * scale;
+                const next_iters: usize = if (next_f >= @as(f64, @floatFromInt(max_calibrated_iters)))
+                    max_calibrated_iters
+                else
+                    @intFromFloat(next_f);
+                if (next_iters <= inner_iters) break;
+                inner_iters = next_iters;
+            }
+        }
+
+        // Warmup rounds
         var w: usize = 0;
         while (w < self.opts.warmup) : (w += 1) {
             var k: usize = 0;
@@ -116,6 +165,7 @@ const BenchSuite = struct {
             .name = name,
             .bytes = bytes_per_iter,
             .matches = last_matches,
+            .inner_iters = inner_iters,
             .stats = st,
             .note = note,
         });
@@ -189,11 +239,21 @@ const LoadedCorpora = struct {
     multi_utf8: []u8,
     multi_gbk: []u8,
     multi_u16le: []u8,
+    multi_u16be: []u8,
+    shift_jis: []u8,
+    win1252: []u8,
     adversarial: []u8,
     multiline: []u8,
     redos: []u8,
+    sample_plain: []u8,
     sample_gz: []u8,
+    sample_mm_gz: []u8,
     sample_zst: []u8,
+    sample_xz: []u8,
+    sample_bz2: []u8,
+    sample_lz4: []u8,
+    archive_targz: []u8,
+    archive_zip: []u8,
 
     fn load(gpa: std.mem.Allocator, io: std.Io, opts: CliOptions) !LoadedCorpora {
         const try_std = !opts.quick;
@@ -203,8 +263,10 @@ const LoadedCorpora = struct {
         const prose = std_prose orelse try readWithFallbackRepeat(gpa, io, "corpus/fixtures/compressed/sample.txt", fallback_prose_unit, 256);
         errdefer gpa.free(prose);
 
+        // In --quick mode, synthesize realistic NDJSON log traffic rather than falling back to English prose
+        // so ISO-date, log-level alternation, and capture/replacement benchmarks always match realistically.
         const logs = (if (using_standard) try readJoinedOptional(gpa, io, opts.corpus_dir, "logs_ndjson.jsonl") else null) orelse
-            try readWithFallbackRepeat(gpa, io, "corpus/fixtures/compressed/sample.txt", fallback_logs_unit, 256);
+            try buildSyntheticQuickLogs(gpa, 512);
         errdefer gpa.free(logs);
 
         const multi_utf8 = (if (using_standard) try readJoinedOptional(gpa, io, opts.corpus_dir, "multilingual_utf8.txt") else null) orelse
@@ -219,6 +281,15 @@ const LoadedCorpora = struct {
             try readWithFallbackRepeat(gpa, io, "corpus/fixtures/encodings/utf16le_bom.txt", fallback_utf16le_unit, 1);
         errdefer gpa.free(multi_u16le);
 
+        const multi_u16be = try readWithFallbackRepeat(gpa, io, "corpus/fixtures/encodings/utf16be_bom.txt", fallback_utf16be_unit, 1);
+        errdefer gpa.free(multi_u16be);
+
+        const shift_jis = try readWithFallbackRepeat(gpa, io, "corpus/fixtures/encodings/shift_jis.txt", fallback_shift_jis_unit, 64);
+        errdefer gpa.free(shift_jis);
+
+        const win1252 = try readWithFallbackRepeat(gpa, io, "corpus/fixtures/encodings/windows1252.txt", fallback_win1252_unit, 64);
+        errdefer gpa.free(win1252);
+
         const adversarial = (if (using_standard) try readJoinedOptional(gpa, io, opts.corpus_dir, "adversarial_prefilter.txt") else null) orelse
             try readWithFallbackRepeat(gpa, io, "corpus/fixtures/adversarial/prefilter_fp_trap.txt", fallback_prose_unit, 256);
         errdefer gpa.free(adversarial);
@@ -229,13 +300,39 @@ const LoadedCorpora = struct {
         const redos = try readWithFallbackRepeat(gpa, io, "corpus/fixtures/adversarial/redos_traps.txt", fallback_redos_unit, 32);
         errdefer gpa.free(redos);
 
+        const sample_plain = try readWithFallbackRepeat(gpa, io, "corpus/fixtures/compressed/sample.txt", fallback_prose_unit, 256);
+        errdefer gpa.free(sample_plain);
+
         const sample_gz = (if (using_standard) try readJoinedOptional(gpa, io, opts.corpus_dir, "compressed_standard/prose_en_sub.txt.gz") else null) orelse
             try readOptionalOrEmpty(gpa, io, "corpus/fixtures/compressed/sample.txt.gz");
         errdefer gpa.free(sample_gz);
 
+        const sample_mm_gz = try readOptionalOrEmpty(gpa, io, "corpus/fixtures/compressed/sample_multimember.txt.gz");
+        errdefer gpa.free(sample_mm_gz);
+
         const sample_zst = (if (using_standard) try readJoinedOptional(gpa, io, opts.corpus_dir, "compressed_standard/prose_en_sub.txt.zst") else null) orelse
             try readOptionalOrEmpty(gpa, io, "corpus/fixtures/compressed/sample.txt.zst");
         errdefer gpa.free(sample_zst);
+
+        const sample_xz = (if (using_standard) try readJoinedOptional(gpa, io, opts.corpus_dir, "compressed_standard/prose_en_sub.txt.xz") else null) orelse
+            try readOptionalOrEmpty(gpa, io, "corpus/fixtures/compressed/sample.txt.xz");
+        errdefer gpa.free(sample_xz);
+
+        const sample_bz2 = (if (using_standard) try readJoinedOptional(gpa, io, opts.corpus_dir, "compressed_standard/prose_en_sub.txt.bz2") else null) orelse
+            try readOptionalOrEmpty(gpa, io, "corpus/fixtures/compressed/sample.txt.bz2");
+        errdefer gpa.free(sample_bz2);
+
+        const sample_lz4 = (if (using_standard) try readJoinedOptional(gpa, io, opts.corpus_dir, "compressed_standard/prose_en_sub.txt.lz4") else null) orelse
+            try readOptionalOrEmpty(gpa, io, "corpus/fixtures/compressed/sample.txt.lz4");
+        errdefer gpa.free(sample_lz4);
+
+        const archive_targz = (if (using_standard) try readJoinedOptional(gpa, io, opts.corpus_dir, "compressed_standard/code_bundle.tar.gz") else null) orelse
+            try readOptionalOrEmpty(gpa, io, "corpus/fixtures/compressed/archive.tar.gz");
+        errdefer gpa.free(archive_targz);
+
+        const archive_zip = (if (using_standard) try readJoinedOptional(gpa, io, opts.corpus_dir, "compressed_standard/code_bundle.zip") else null) orelse
+            try readOptionalOrEmpty(gpa, io, "corpus/fixtures/compressed/archive.zip");
+        errdefer gpa.free(archive_zip);
 
         return .{
             .gpa = gpa,
@@ -245,11 +342,21 @@ const LoadedCorpora = struct {
             .multi_utf8 = multi_utf8,
             .multi_gbk = multi_gbk,
             .multi_u16le = multi_u16le,
+            .multi_u16be = multi_u16be,
+            .shift_jis = shift_jis,
+            .win1252 = win1252,
             .adversarial = adversarial,
             .multiline = multiline,
             .redos = redos,
+            .sample_plain = sample_plain,
             .sample_gz = sample_gz,
+            .sample_mm_gz = sample_mm_gz,
             .sample_zst = sample_zst,
+            .sample_xz = sample_xz,
+            .sample_bz2 = sample_bz2,
+            .sample_lz4 = sample_lz4,
+            .archive_targz = archive_targz,
+            .archive_zip = archive_zip,
         };
     }
 
@@ -259,13 +366,48 @@ const LoadedCorpora = struct {
         self.gpa.free(self.multi_utf8);
         self.gpa.free(self.multi_gbk);
         self.gpa.free(self.multi_u16le);
+        self.gpa.free(self.multi_u16be);
+        self.gpa.free(self.shift_jis);
+        self.gpa.free(self.win1252);
         self.gpa.free(self.adversarial);
         self.gpa.free(self.multiline);
         self.gpa.free(self.redos);
+        self.gpa.free(self.sample_plain);
         self.gpa.free(self.sample_gz);
+        self.gpa.free(self.sample_mm_gz);
         self.gpa.free(self.sample_zst);
+        self.gpa.free(self.sample_xz);
+        self.gpa.free(self.sample_bz2);
+        self.gpa.free(self.sample_lz4);
+        self.gpa.free(self.archive_targz);
+        self.gpa.free(self.archive_zip);
     }
 };
+
+fn buildSyntheticQuickLogs(gpa: std.mem.Allocator, lines: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    const levels = [_][]const u8{ "INFO", "INFO", "INFO", "WARN", "ERROR", "FATAL", "INFO", "TIMEOUT" };
+    const svcs = [_][]const u8{ "auth", "gateway", "search", "ingest", "billing", "index" };
+    const codes = [_]u16{ 200, 201, 204, 429, 503, 500, 200, 504 };
+    var line_buf: [256]u8 = undefined;
+    for (0..lines) |i| {
+        const lv = levels[i % levels.len];
+        const svc = svcs[(i * 3 + 1) % svcs.len];
+        const code = codes[i % codes.len];
+        const day: usize = 1 + (i % 28);
+        const hr: usize = i % 24;
+        const mn: usize = (i * 7) % 60;
+        const sc: usize = (i * 13) % 60;
+        const row = try std.fmt.bufPrint(
+            &line_buf,
+            "{{\"ts\":\"2026-11-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z\",\"level\":\"{s}\",\"svc\":\"{s}\",\"req\":\"{x:0>8}-{x:0>4}\",\"status\":{d}}}\n",
+            .{ day, hr, mn, sc, lv, svc, 0xdead0000 +% i, 0x1000 +% (i % 4096), code },
+        );
+        try out.appendSlice(gpa, row);
+    }
+    return out.toOwnedSlice(gpa);
+}
 
 fn readJoinedOptional(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, rel: []const u8) !?[]u8 {
     const joined = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ dir, rel });
@@ -303,10 +445,14 @@ fn readWithFallbackRepeat(
 }
 
 const fallback_prose_unit = "Sherlock Holmes examined the manuscript by lamplight in Baker Street, London.\n";
-const fallback_logs_unit = "{\"ts\":\"2026-11-25T08:00:00Z\",\"level\":\"ERROR\",\"svc\":\"auth\",\"req\":\"0000deadbeef\",\"status\":503}\n";
 const fallback_utf8_unit = "2026 WARN \u{212A}elvin caf\u{00E9} \u{4E2D}\u{6587}\u{6D4B}\u{8BD5} stra\u{00DF}e STRA\u{1E9E}E\n";
 const fallback_ascii_unit = "INFO benchmark fallback text line 12345\n";
 const fallback_utf16le_unit = "\xFF\xFES\x00h\x00e\x00r\x00l\x00o\x00c\x00k\x00\n\x00";
+const fallback_utf16be_unit = "\xFE\xFF\x00S\x00h\x00e\x00r\x00l\x00o\x00c\x00k\x00\n";
+// Shift_JIS bytes for "高速検索 EngineStatus req-100\n" (\x8D\x82 = 高, \x91\xAC = 速, \x8C\x9F = 検, \x8D\xF5 = 索)
+const fallback_shift_jis_unit = "\x8D\x82\x91\xAC\x8C\x9F\x8D\xF5 EngineStatus req-100\n";
+// Windows-1252 bytes with Euro (0x80 -> U+20AC), smart quotes (0x93/0x94), and accented caf\xE9
+const fallback_win1252_unit = "Price \x8042.50 \x93caf\xE9\x94 EngineStatus ok\n";
 const fallback_multiline_unit = "pub const Packet = struct {\n    id: u64,\n    payload: []const u8,\n};\n";
 const fallback_redos_unit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";
 
@@ -319,6 +465,7 @@ const CountSink = struct {
             .match => |le| {
                 self.matches += le.matches.len;
                 self.checksum +%= le.absolute_offset ^ le.bytes.len;
+                if (le.replaced) |rep| self.checksum +%= rep.len;
             },
             else => {},
         }
@@ -374,7 +521,7 @@ fn benchCompileModel(suite: *BenchSuite, pats16: []const []const u8, pats64: []c
 
     const FinderCompileCtx = struct { pat: []const u8, opts: wg.FindOptions };
     var fc_sens = FinderCompileCtx{ .pat = "Sherlock Holmes", .opts = .{} };
-    try suite.run("compile", "finder_sensitive", 0, 2000, "", struct {
+    try suite.run("compile", "finder_sensitive", 0, 500, "", struct {
         fn f(c: *FinderCompileCtx) !u64 {
             const x = try wg.Finder.init(c.pat, c.opts);
             std.mem.doNotOptimizeAway(x);
@@ -384,7 +531,7 @@ fn benchCompileModel(suite: *BenchSuite, pats16: []const []const u8, pats64: []c
 
     const MultiCompileCtx = struct { gpa: std.mem.Allocator, pats: []const []const u8 };
     var mc16 = MultiCompileCtx{ .gpa = gpa, .pats = pats16 };
-    try suite.run("compile", "multi_16_teddy", 0, 50, "", struct {
+    try suite.run("compile", "multi_16_teddy", 0, 20, "", struct {
         fn f(c: *MultiCompileCtx) !u64 {
             var m = try wg.Multi.init(c.gpa, c.pats, .{});
             defer m.deinit();
@@ -393,7 +540,7 @@ fn benchCompileModel(suite: *BenchSuite, pats16: []const []const u8, pats64: []c
     }.f, &mc16);
 
     var mc64 = MultiCompileCtx{ .gpa = gpa, .pats = pats64 };
-    try suite.run("compile", "multi_64_ac", 0, 20, "", struct {
+    try suite.run("compile", "multi_64_ac", 0, 10, "", struct {
         fn f(c: *MultiCompileCtx) !u64 {
             var m = try wg.Multi.init(c.gpa, c.pats, .{});
             defer m.deinit();
@@ -403,7 +550,7 @@ fn benchCompileModel(suite: *BenchSuite, pats16: []const []const u8, pats64: []c
 
     const RegexCompileCtx = struct { gpa: std.mem.Allocator, pat: []const u8, opts: wg.RegexOptions };
     var rc_pre = RegexCompileCtx{ .gpa = gpa, .pat = "ERROR.*req=[0-9a-f]{8,12}", .opts = .{} };
-    try suite.run("compile", "regex_prefixed", 0, 100, "", struct {
+    try suite.run("compile", "regex_prefixed", 0, 10, "", struct {
         fn f(c: *RegexCompileCtx) !u64 {
             var re = try wg.Regex.init(c.gpa, c.pat, c.opts);
             defer re.deinit();
@@ -412,7 +559,7 @@ fn benchCompileModel(suite: *BenchSuite, pats16: []const []const u8, pats64: []c
     }.f, &rc_pre);
 
     var rc_uni = RegexCompileCtx{ .gpa = gpa, .pat = "\\b\\p{L}{4,10}\\b", .opts = .{} };
-    try suite.run("compile", "regex_unicode_prop", 0, 50, "", struct {
+    try suite.run("compile", "regex_unicode_prop", 0, 4, "", struct {
         fn f(c: *RegexCompileCtx) !u64 {
             var re = try wg.Regex.init(c.gpa, c.pat, c.opts);
             defer re.deinit();
@@ -422,7 +569,7 @@ fn benchCompileModel(suite: *BenchSuite, pats16: []const []const u8, pats64: []c
 
     const SetCompileCtx = struct { gpa: std.mem.Allocator, pats: []const []const u8 };
     var sc32 = SetCompileCtx{ .gpa = gpa, .pats = pats64[0..32] };
-    try suite.run("compile", "regex_set_32", 0, 10, "", struct {
+    try suite.run("compile", "regex_set_32", 0, 4, "", struct {
         fn f(c: *SetCompileCtx) !u64 {
             var rs = try wg.RegexSet.init(c.gpa, c.pats, .{});
             defer rs.deinit();
@@ -439,7 +586,7 @@ fn benchOneshotAndPrebuilt(
 ) !void {
     const gpa = suite.gpa;
     const prose = corpora.prose;
-    const inner_scan: usize = if (prose.len < 256 * 1024) 16 else 1;
+    const inner_scan: usize = 1;
 
     // 1. Oneshot model: compile + count spans
     const OneFinderCtx = struct { hay: []const u8, pat: []const u8 };
@@ -495,7 +642,8 @@ fn benchOneshotAndPrebuilt(
     }.f, &fs_ucase);
 
     // Multi engines: ByteSet, RarePair, Teddy-16, AhoCorasick-64
-    const pats_bytes = [_][]const u8{ "Q", "Z", "X" };
+    // Note: {"W", "Y", "M"} are single-byte uppercase anchors present in both sample.txt and prose_en.txt.
+    const pats_bytes = [_][]const u8{ "W", "Y", "M" };
     const pats_pair = [_][]const u8{ "Sherlock", "Moriarty" };
     var m_bytes = try wg.Multi.init(gpa, &pats_bytes, .{});
     defer m_bytes.deinit();
@@ -505,6 +653,11 @@ fn benchOneshotAndPrebuilt(
     defer m_16.deinit();
     var m_64 = try wg.Multi.init(gpa, pats64, .{});
     defer m_64.deinit();
+
+    // Enforce genuine engine tier dispatch so multi_64_adversarial never silently degrades to RarePair
+    if (!std.mem.eql(u8, m_bytes.engineName(), "bytes")) return error.ExpectedByteSetEngine;
+    if (!std.mem.eql(u8, m_pair.engineName(), "pairs")) return error.ExpectedRarePairEngine;
+    if (!std.mem.eql(u8, m_64.engineName(), "ac")) return error.ExpectedAhoCorasickEngine;
 
     const MScanCtx = struct { multi: *const wg.Multi, hay: []const u8 };
     var ms_bytes = MScanCtx{ .multi = &m_bytes, .hay = prose };
@@ -533,7 +686,7 @@ fn benchOneshotAndPrebuilt(
         }
     }.f, &ms_64);
 
-    // Regex prebuilt & ReDoS linear-time
+    // Regex prebuilt, RegexSet scan, & ReDoS linear-time
     var re_prefix = try wg.Regex.init(gpa, "Sherlock\\s+[A-Z][a-z]+", .{});
     defer re_prefix.deinit();
     var re_alt = try wg.Regex.init(gpa, "(?:ERROR|FATAL|CRITICAL|TIMEOUT)", .{});
@@ -567,11 +720,42 @@ fn benchOneshotAndPrebuilt(
             return countAllSpansRegex(c.re, c.hay, c.scratch);
         }
     }.f, &rs_lit);
-    try suite.run("prebuilt", "regex_redos_linear_guard", corpora.redos.len, 8, "O(n) DFA/NFA", struct {
+    try suite.run("prebuilt", "regex_redos_linear_guard", corpora.redos.len, inner_scan, "O(n) DFA/NFA", struct {
         fn f(c: *RScanCtx) !u64 {
             return countAllSpansRegex(c.re, c.hay, c.scratch);
         }
     }.f, &rs_redos);
+
+    // RegexSet simultaneous multi-regex line scan (12 log triage regexes)
+    const rset_pats = [_][]const u8{
+        "ERROR",
+        "FATAL",
+        "WARN",
+        "TIMEOUT",
+        "status\":50[0-9]",
+        "status\":429",
+        "svc\":\"auth\"",
+        "svc\":\"gateway\"",
+        "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}",
+        "req\":\"[0-9a-f]{8}",
+        "PANIC_[A-Z]+",
+        "DEADLOCK_[0-9]+",
+    };
+    var rset = try wg.RegexSet.init(gpa, &rset_pats, .{});
+    defer rset.deinit();
+    const RSetCtx = struct { rs: *const wg.RegexSet, hay: []const u8 };
+    var rset_ctx = RSetCtx{ .rs = &rset, .hay = corpora.logs };
+    try suite.run("prebuilt", "regex_set_12_logs", corpora.logs.len, inner_scan, "12-pattern set", struct {
+        fn f(c: *RSetCtx) !u64 {
+            var s = CountSink{};
+            const r = try wg.searchSourceSlice(CountSink, &s, "rset", c.hay, c.rs, .{
+                .max_source_bytes = 64 * 1024 * 1024,
+                .max_request_bytes = 64 * 1024 * 1024,
+                .max_output_bytes = 64 * 1024 * 1024,
+            });
+            return r.matched_lines;
+        }
+    }.f, &rset_ctx);
 
     // 3. count-captures model
     var re_cap = try wg.Regex.init(gpa, "(?P<level>ERROR|WARN|INFO).*?([0-9]{3})", .{});
@@ -595,7 +779,7 @@ fn benchOneshotAndPrebuilt(
 fn benchGrepModel(suite: *BenchSuite, corpora: *const LoadedCorpora) !void {
     const gpa = suite.gpa;
     const prose = corpora.prose;
-    const inner: usize = if (prose.len < 256 * 1024) 8 else 1;
+    const inner: usize = 1;
 
     const f_sh = try wg.Finder.init("Sherlock", .{});
     const base_cfg = wg.SearchConfig{
@@ -641,10 +825,46 @@ fn benchGrepModel(suite: *BenchSuite, corpora: *const LoadedCorpora) !void {
         }
     }.f, &gf_wa);
 
-    // Encoding transcoding grep: UTF-8 vs GBK vs UTF-16LE
+    // Multiline (-U) cross-line regex over `corpora.multiline`
+    const GrepRegexCtx = struct { hay: []const u8, re: *const wg.Regex, cfg: wg.SearchConfig };
+    {
+        var re_ml = try wg.Regex.init(gpa, "[A-Za-z_][A-Za-z0-9_ ]*\\{\\n[^\\}]*\\}", .{
+            .multiline = true,
+            .dot_all = false,
+        });
+        defer re_ml.deinit();
+        var cfg_ml = base_cfg;
+        cfg_ml.multiline = true;
+        var g_ml = GrepRegexCtx{ .hay = corpora.multiline, .re = &re_ml, .cfg = cfg_ml };
+        try suite.run("grep", "multiline_blocks_u", corpora.multiline.len, inner, "-U cross-line", struct {
+            fn f(c: *GrepRegexCtx) !u64 {
+                var s = CountSink{};
+                const r = try wg.searchSourceSlice(CountSink, &s, "ml", c.hay, c.re, c.cfg);
+                return r.matched_lines;
+            }
+        }.f, &g_ml);
+    }
+
+    // Replacement (-r) with named captures on logs
+    {
+        var re_rep = try wg.Regex.init(gpa, "(?P<level>ERROR|WARN|FATAL).*?(?P<code>[0-9]{3})", .{});
+        defer re_rep.deinit();
+        var cfg_rep = base_cfg;
+        cfg_rep.allocator = gpa;
+        cfg_rep.replacement = "[${level}@${code}]";
+        var g_rep = GrepRegexCtx{ .hay = corpora.logs, .re = &re_rep, .cfg = cfg_rep };
+        try suite.run("replace", "regex_named_replace_logs", corpora.logs.len, inner, "-r ${name}", struct {
+            fn f(c: *GrepRegexCtx) !u64 {
+                var s = CountSink{};
+                const r = try wg.searchSourceSlice(CountSink, &s, "rep", c.hay, c.re, c.cfg);
+                return r.matched_lines ^ (s.checksum & 0);
+            }
+        }.f, &g_rep);
+    }
+
+    // Encoding transcoding grep: UTF-8, GBK, GB18030, UTF-16LE, UTF-16BE, Shift_JIS, Windows-1252
     var re_han = try wg.Regex.init(gpa, "\\p{Han}+", .{});
     defer re_han.deinit();
-    const GrepRegexCtx = struct { hay: []const u8, re: *const wg.Regex, cfg: wg.SearchConfig };
 
     var gr_u8 = GrepRegexCtx{ .hay = corpora.multi_utf8, .re = &re_han, .cfg = base_cfg };
     try suite.run("grep", "encoding_utf8_han", corpora.multi_utf8.len, inner, "", struct {
@@ -667,6 +887,18 @@ fn benchGrepModel(suite: *BenchSuite, corpora: *const LoadedCorpora) !void {
         }
     }.f, &gr_gbk);
 
+    var cfg_gb18030 = base_cfg;
+    cfg_gb18030.encoding = .gb18030;
+    cfg_gb18030.allocator = gpa;
+    var gr_gb18030 = GrepRegexCtx{ .hay = corpora.multi_gbk, .re = &re_han, .cfg = cfg_gb18030 };
+    try suite.run("grep", "encoding_gb18030_transcode", corpora.multi_gbk.len, inner, "GB18030", struct {
+        fn f(c: *GrepRegexCtx) !u64 {
+            var s = CountSink{};
+            const r = try wg.searchSourceSlice(CountSink, &s, "gb18030", c.hay, c.re, c.cfg);
+            return r.matched_lines;
+        }
+    }.f, &gr_gb18030);
+
     var cfg_u16 = base_cfg;
     cfg_u16.encoding = .auto;
     cfg_u16.allocator = gpa;
@@ -674,45 +906,78 @@ fn benchGrepModel(suite: *BenchSuite, corpora: *const LoadedCorpora) !void {
     try suite.run("grep", "encoding_utf16le_transcode", corpora.multi_u16le.len, inner, "SIMD UTF16LE", struct {
         fn f(c: *GrepRegexCtx) !u64 {
             var s = CountSink{};
-            const r = try wg.searchSourceSlice(CountSink, &s, "u16", c.hay, c.re, c.cfg);
+            const r = try wg.searchSourceSlice(CountSink, &s, "u16le", c.hay, c.re, c.cfg);
             return r.matched_lines;
         }
     }.f, &gr_u16);
 
-    // Compressed streaming grep (.gz and .zst)
+    var gr_u16be = GrepRegexCtx{ .hay = corpora.multi_u16be, .re = &re_han, .cfg = cfg_u16 };
+    try suite.run("grep", "encoding_utf16be_transcode", corpora.multi_u16be.len, inner, "UTF16BE BOM", struct {
+        fn f(c: *GrepRegexCtx) !u64 {
+            var s = CountSink{};
+            const r = try wg.searchSourceSlice(CountSink, &s, "u16be", c.hay, c.re, c.cfg);
+            return r.matched_lines;
+        }
+    }.f, &gr_u16be);
+
+    var cfg_sjis = base_cfg;
+    cfg_sjis.encoding = .shift_jis;
+    cfg_sjis.allocator = gpa;
+    var gr_sjis = GrepRegexCtx{ .hay = corpora.shift_jis, .re = &re_han, .cfg = cfg_sjis };
+    try suite.run("grep", "encoding_shift_jis_transcode", corpora.shift_jis.len, inner, "Shift_JIS", struct {
+        fn f(c: *GrepRegexCtx) !u64 {
+            var s = CountSink{};
+            const r = try wg.searchSourceSlice(CountSink, &s, "sjis", c.hay, c.re, c.cfg);
+            return r.matched_lines;
+        }
+    }.f, &gr_sjis);
+
+    var re_latin = try wg.Regex.init(gpa, "[A-Za-z]{4,}", .{});
+    defer re_latin.deinit();
+    var cfg_w1252 = base_cfg;
+    cfg_w1252.encoding = .windows1252;
+    cfg_w1252.allocator = gpa;
+    var gr_w1252 = GrepRegexCtx{ .hay = corpora.win1252, .re = &re_latin, .cfg = cfg_w1252 };
+    try suite.run("grep", "encoding_windows1252_transcode", corpora.win1252.len, inner, "CP1252", struct {
+        fn f(c: *GrepRegexCtx) !u64 {
+            var s = CountSink{};
+            const r = try wg.searchSourceSlice(CountSink, &s, "w1252", c.hay, c.re, c.cfg);
+            return r.matched_lines;
+        }
+    }.f, &gr_w1252);
+
+    // Compressed streaming grep (.gz, .zst, .xz, .bz2, .lz4)
     const CompCtx = struct { gpa: std.mem.Allocator, data: []const u8, finder: *const wg.Finder, cfg: wg.SearchConfig };
     var cfg_comp = base_cfg;
     cfg_comp.compression = .auto;
     cfg_comp.max_decompressed_bytes = 64 * 1024 * 1024;
 
-    if (corpora.sample_gz.len > 0) {
-        var cg = CompCtx{ .gpa = gpa, .data = corpora.sample_gz, .finder = &f_sh, .cfg = cfg_comp };
-        try suite.run("grep", "compressed_stream_gzip", corpora.sample_gz.len, inner, "raw MiB/s", struct {
+    const comp_cases = [_]struct { name: []const u8, data: []const u8 }{
+        .{ .name = "compressed_stream_gzip", .data = corpora.sample_gz },
+        .{ .name = "compressed_stream_zstd", .data = corpora.sample_zst },
+        .{ .name = "compressed_stream_xz", .data = corpora.sample_xz },
+        .{ .name = "compressed_stream_bzip2", .data = corpora.sample_bz2 },
+        .{ .name = "compressed_stream_lz4", .data = corpora.sample_lz4 },
+    };
+    for (comp_cases) |cc| {
+        if (cc.data.len == 0) continue;
+        var ctx = CompCtx{ .gpa = gpa, .data = cc.data, .finder = &f_sh, .cfg = cfg_comp };
+        try suite.run("grep", cc.name, cc.data.len, inner, "raw MiB/s", struct {
             fn f(c: *CompCtx) !u64 {
                 var rdr = std.Io.Reader.fixed(c.data);
                 var s = CountSink{};
-                const r = try wg.searchSource(CountSink, c.gpa, &s, &rdr, "gz", c.finder, c.cfg);
+                const r = try wg.searchSource(CountSink, c.gpa, &s, &rdr, "comp", c.finder, c.cfg);
                 return r.matched_lines;
             }
-        }.f, &cg);
-    }
-    if (corpora.sample_zst.len > 0) {
-        var cz = CompCtx{ .gpa = gpa, .data = corpora.sample_zst, .finder = &f_sh, .cfg = cfg_comp };
-        try suite.run("grep", "compressed_stream_zstd", corpora.sample_zst.len, inner, "raw MiB/s", struct {
-            fn f(c: *CompCtx) !u64 {
-                var rdr = std.Io.Reader.fixed(c.data);
-                var s = CountSink{};
-                const r = try wg.searchSource(CountSink, c.gpa, &s, &rdr, "zst", c.finder, c.cfg);
-                return r.matched_lines;
-            }
-        }.f, &cz);
+        }.f, &ctx);
     }
 }
 
 fn benchEngineSpecific(suite: *BenchSuite, corpora: *const LoadedCorpora) !void {
     const gpa = suite.gpa;
+    const io = suite.io;
     const prose = corpora.prose;
-    const inner: usize = if (prose.len < 256 * 1024) 8 else 1;
+    const inner: usize = 1;
     const f_sh = try wg.Finder.init("Sherlock", .{});
     const base_cfg = wg.SearchConfig{
         .max_source_bytes = 64 * 1024 * 1024,
@@ -782,7 +1047,7 @@ fn benchEngineSpecific(suite: *BenchSuite, corpora: *const LoadedCorpora) !void 
         const f_absent = try wg.Finder.init("QXJ_IMPOSSIBLE_BLOOM_SKIP_99", .{});
         const BloomQueryCtx = struct { b: *const wg.NgramBloom, f_hit: *const wg.Finder, f_miss: *const wg.Finder };
         var bq = BloomQueryCtx{ .b = &bloom, .f_hit = &f_sh, .f_miss = &f_absent };
-        try suite.run("bloom", "ngram_bloom_prescreen_query", 0, 10000, "hit+miss pair", struct {
+        try suite.run("bloom", "ngram_bloom_prescreen_query", 0, 2000, "hit+miss pair", struct {
             fn f(c: *BloomQueryCtx) !u64 {
                 const a: u64 = @intFromBool(c.b.mayContainFinder(c.f_hit));
                 const b: u64 = @intFromBool(c.b.mayContainFinder(c.f_miss));
@@ -816,9 +1081,162 @@ fn benchEngineSpecific(suite: *BenchSuite, corpora: *const LoadedCorpora) !void 
         }.f, &actx);
     }
 
-    // 4. Intra-source parallel scaling (1, 2, 4, 8 workers)
+    // 4. Pull iterators (`SourcePull` & `ReaderPull`)
     {
-        // Ensure at least 4 MiB buffer when in quick/fixture mode so parallel workers have real chunks
+        const PullCtx = struct { gpa: std.mem.Allocator, hay: []const u8, finder: *const wg.Finder, cfg: wg.SearchConfig };
+        var pctx = PullCtx{ .gpa = gpa, .hay = prose, .finder = &f_sh, .cfg = base_cfg };
+        try suite.run("pull", "source_pull_slice", prose.len, inner, "openSourcePull", struct {
+            fn f(c: *PullCtx) !u64 {
+                var pull = wg.openSourcePull(c.gpa, c.finder, "sp", c.hay, c.cfg);
+                defer pull.deinit();
+                var matches: u64 = 0;
+                while (try pull.next()) |pev| {
+                    if (pev.kind == .match) matches += 1;
+                }
+                return matches;
+            }
+        }.f, &pctx);
+
+        try suite.run("pull", "reader_pull_stream", prose.len, inner, "openReaderPull", struct {
+            fn f(c: *PullCtx) !u64 {
+                var rdr = std.Io.Reader.fixed(c.hay);
+                var pull = try wg.openReaderPull(c.gpa, c.finder, "rp", &rdr, c.cfg);
+                defer pull.deinit();
+                var matches: u64 = 0;
+                while (try pull.next()) |pev| {
+                    if (pev.kind == .match) matches += 1;
+                }
+                return matches;
+            }
+        }.f, &pctx);
+    }
+
+    // 5. Reverse tail search (`searchSourceReverseSlice`) & zero-alloc line probe (`probeLineAtBuf`)
+    {
+        const RevCtx = struct { hay: []const u8, finder: *const wg.Finder, cfg: wg.SearchConfig };
+        var rfull = RevCtx{ .hay = prose, .finder = &f_sh, .cfg = base_cfg };
+        try suite.run("reverse", "search_reverse_slice_full", prose.len, inner, "newest-first", struct {
+            fn f(c: *RevCtx) !u64 {
+                var s = CountSink{};
+                const r = try wg.searchSourceReverseSlice(CountSink, &s, "rev", c.hay, c.finder, c.cfg);
+                return r.matched_lines;
+            }
+        }.f, &rfull);
+
+        var cfg_tail = base_cfg;
+        cfg_tail.max_results = 5;
+        var rtail = RevCtx{ .hay = prose, .finder = &f_sh, .cfg = cfg_tail };
+        try suite.run("reverse", "search_reverse_slice_tail5", prose.len, inner, "max_results=5", struct {
+            fn f(c: *RevCtx) !u64 {
+                var s = CountSink{};
+                const r = try wg.searchSourceReverseSlice(CountSink, &s, "tail", c.hay, c.finder, c.cfg);
+                return r.matched_lines;
+            }
+        }.f, &rtail);
+
+        const prose_ro: []const u8 = prose;
+        const ra_prose = wg.RandomAccess.fromSlice(&prose_ro);
+        const ProbeCtx = struct { ra: wg.RandomAccess, len: usize };
+        var prb = ProbeCtx{ .ra = ra_prose, .len = prose.len };
+        try suite.run("probe", "probe_line_at_buf_8offsets", 0, 100, "0-alloc 8 probes", struct {
+            fn f(c: *ProbeCtx) !u64 {
+                var buf: [4096]u8 = undefined;
+                var total: u64 = 0;
+                for (0..8) |i| {
+                    const off: u64 = (@as(u64, c.len) * (i + 1)) / 9;
+                    if (try wg.probeLineAtBuf(c.ra, off, &buf, .{})) |lp| {
+                        total += lp.bytes.len;
+                    }
+                }
+                return total;
+            }
+        }.f, &prb);
+    }
+
+    // 6. Archives: `searchArchiveSlice` vs constant-memory `searchTarStream` (.tar.gz & .zip)
+    {
+        var re_word = try wg.Regex.init(gpa, "[A-Za-z]{5,}", .{});
+        defer re_word.deinit();
+        const ArchCtx = struct { gpa: std.mem.Allocator, io: std.Io, data: []const u8, re: *const wg.Regex };
+        if (corpora.archive_targz.len > 0) {
+            var ac_tgz = ArchCtx{ .gpa = gpa, .io = io, .data = corpora.archive_targz, .re = &re_word };
+            try suite.run("archive", "archive_targz_slice", corpora.archive_targz.len, inner, "in-mem unpack", struct {
+                fn f(c: *ArchCtx) !u64 {
+                    var s = CountSink{};
+                    const sum = try wg.searchArchiveSlice(CountSink, c.gpa, c.io, &s, c.data, c.re, .{});
+                    return sum.matched_lines;
+                }
+            }.f, &ac_tgz);
+
+            try suite.run("archive", "archive_targz_tar_stream", corpora.archive_targz.len, inner, "O(buf) stream", struct {
+                fn f(c: *ArchCtx) !u64 {
+                    var rdr = std.Io.Reader.fixed(c.data);
+                    var s = CountSink{};
+                    const sum = try wg.searchTarStream(CountSink, c.gpa, c.io, &s, &rdr, c.re, .{});
+                    return sum.matched_lines;
+                }
+            }.f, &ac_tgz);
+        }
+        if (corpora.archive_zip.len > 0) {
+            var ac_zip = ArchCtx{ .gpa = gpa, .io = io, .data = corpora.archive_zip, .re = &re_word };
+            try suite.run("archive", "archive_zip_slice", corpora.archive_zip.len, inner, "in-mem zip", struct {
+                fn f(c: *ArchCtx) !u64 {
+                    var s = CountSink{};
+                    const sum = try wg.searchArchiveSlice(CountSink, c.gpa, c.io, &s, c.data, c.re, .{});
+                    return sum.matched_lines;
+                }
+            }.f, &ac_zip);
+        }
+    }
+
+    // 7. Seekable compressed random-access: `GzipIndex` & `ZstdSeekTable`
+    {
+        if (corpora.sample_mm_gz.len > 0) {
+            var gidx = try wg.GzipIndex.buildFromSlice(gpa, corpora.sample_mm_gz, 0);
+            defer gidx.deinit(gpa);
+            const mm_ro: []const u8 = corpora.sample_mm_gz;
+            const ra_mm = wg.RandomAccess.fromSlice(&mm_ro);
+            const idx_rdr = wg.IndexedGzipReader.init(gpa, ra_mm, &gidx);
+            const ra_uncomp = idx_rdr.randomAccess();
+            const total_sz = gidx.total_uncompressed_size;
+
+            const GzSeekCtx = struct { gpa: std.mem.Allocator, ra: wg.RandomAccess, total: u64 };
+            var gsc = GzSeekCtx{ .gpa = gpa, .ra = ra_uncomp, .total = total_sz };
+            try suite.run("seekable", "gzip_index_probe_line_at", 0, 10, "O(log C) probe", struct {
+                fn f(c: *GzSeekCtx) !u64 {
+                    const off = (c.total * 2) / 3;
+                    var lp = (try wg.probeLineAt(c.gpa, c.ra, off, .{})) orelse return 0;
+                    defer lp.deinit(c.gpa);
+                    return lp.bytes.len;
+                }
+            }.f, &gsc);
+        }
+
+        if (corpora.sample_plain.len > 0) {
+            const sz_bytes = try wg.seekable.compressSeekableZstdAlloc(gpa, corpora.sample_plain, 4096);
+            defer gpa.free(sz_bytes);
+            var ztbl = try wg.ZstdSeekTable.parseFromSlice(gpa, sz_bytes);
+            defer ztbl.deinit(gpa);
+            const sz_ro: []const u8 = sz_bytes;
+            const ra_sz = wg.RandomAccess.fromSlice(&sz_ro);
+            const sz_rdr = wg.SeekableZstdReader.init(gpa, ra_sz, &ztbl);
+            const ra_uncomp = sz_rdr.randomAccess();
+
+            const ZstSeekCtx = struct { gpa: std.mem.Allocator, ra: wg.RandomAccess, total: u64 };
+            var zsc = ZstSeekCtx{ .gpa = gpa, .ra = ra_uncomp, .total = ztbl.total_uncompressed_size };
+            try suite.run("seekable", "zstd_seek_table_probe_line_at", 0, 10, "O(log F) probe", struct {
+                fn f(c: *ZstSeekCtx) !u64 {
+                    const off = (c.total * 2) / 3;
+                    var lp = (try wg.probeLineAt(c.gpa, c.ra, off, .{})) orelse return 0;
+                    defer lp.deinit(c.gpa);
+                    return lp.bytes.len;
+                }
+            }.f, &zsc);
+        }
+    }
+
+    // 8. Intra-source parallel scaling (`countSliceParallel` 1/2/4/8T + `searchSourceSliceParallel` 1/4T)
+    {
         const min_par_len: usize = 4 * 1024 * 1024;
         var owned_par: ?[]u8 = null;
         defer if (owned_par) |b| gpa.free(b);
@@ -868,6 +1286,32 @@ fn benchEngineSpecific(suite: *BenchSuite, corpora: *const LoadedCorpora) !void 
                 }
             }.f, &pctx);
         }
+
+        const event_workers = [_]struct { w: u32, name: []const u8 }{
+            .{ .w = 1, .name = "search_source_parallel_1t" },
+            .{ .w = 4, .name = "search_source_parallel_4t" },
+        };
+        for (event_workers) |wc| {
+            var pctx = ParCtx{
+                .gpa = gpa,
+                .io = suite.io,
+                .hay = par_hay,
+                .finder = &f_sh,
+                .cfg = base_cfg,
+                .workers = wc.w,
+            };
+            try suite.run("parallel", wc.name, par_hay.len, 1, "ordered events", struct {
+                fn f(c: *ParCtx) !u64 {
+                    var s = CountSink{};
+                    const r = try wg.searchSourceSliceParallel(CountSink, c.gpa, c.io, &s, "par", c.hay, c.finder, c.cfg, .{
+                        .workers = c.workers,
+                        .chunk_size = 256 * 1024,
+                        .min_parallel_bytes = 512 * 1024,
+                    });
+                    return r.matched_lines;
+                }
+            }.f, &pctx);
+        }
     }
 }
 
@@ -903,14 +1347,15 @@ fn writeMarkdown(out: *std.Io.Writer, suite: *const BenchSuite, using_standard: 
     try out.print(
         "# libwebgrep Zig In-Process Microbenchmark Report\n\n" ++
             "- Corpus mode: `{s}`\n" ++
-            "- Warmup rounds: `{d}`, Measured rounds: `{d}`\n" ++
+            "- Warmup rounds: `{d}`, Measured rounds: `{d}`, Min round target: `{d:.1} ms`\n" ++
             "- Note: `CV% > 3.0%` is flagged with `*`.\n\n" ++
-            "| Model | Benchmark | Bytes | Matches | Median (ms) | IQR (ms) | MAD (ms) | CV% | Throughput (MiB/s) | Notes |\n" ++
-            "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |\n",
+            "| Model | Benchmark | Bytes | Matches | Iters | Median (ms) | IQR (ms) | MAD (ms) | CV% | Throughput (MiB/s) | Notes |\n" ++
+            "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |\n",
         .{
             if (using_standard) "standard (corpus/generated/standard)" else "quick/fixtures (corpus/fixtures)",
             suite.opts.warmup,
             suite.opts.rounds,
+            suite.opts.min_round_ms,
         },
     );
 
@@ -927,12 +1372,13 @@ fn writeMarkdown(out: *std.Io.Writer, suite: *const BenchSuite, using_standard: 
             tp_count += 1;
         }
         try out.print(
-            "| {s} | `{s}` | {d} | {d} | {d:.4} | {d:.4} | {d:.4} | {d:.2}%{s} | {d:.1} | {s} |\n",
+            "| {s} | `{s}` | {d} | {d} | {d} | {d:.4} | {d:.4} | {d:.4} | {d:.2}%{s} | {d:.1} | {s} |\n",
             .{
                 row.model,
                 row.name,
                 row.bytes,
                 row.matches,
+                row.inner_iters,
                 med_ms,
                 iqr_ms,
                 mad_ms,
@@ -955,17 +1401,18 @@ fn writeMarkdown(out: *std.Io.Writer, suite: *const BenchSuite, using_standard: 
 
 fn writeJson(out: *std.Io.Writer, suite: *const BenchSuite, using_standard: bool) !void {
     try out.print(
-        "{{\"corpus_mode\":\"{s}\",\"warmup\":{d},\"rounds\":{d},\"benchmarks\":[",
+        "{{\"corpus_mode\":\"{s}\",\"warmup\":{d},\"rounds\":{d},\"min_round_ms\":{d:.2},\"benchmarks\":[",
         .{
             if (using_standard) "standard" else "quick",
             suite.opts.warmup,
             suite.opts.rounds,
+            suite.opts.min_round_ms,
         },
     );
     for (suite.rows.items, 0..) |row, idx| {
         if (idx > 0) try out.writeByte(',');
         try out.print(
-            "{{\"model\":\"{s}\",\"name\":\"{s}\",\"bytes\":{d},\"matches\":{d}," ++
+            "{{\"model\":\"{s}\",\"name\":\"{s}\",\"bytes\":{d},\"matches\":{d},\"inner_iters\":{d}," ++
                 "\"median_ns\":{d:.2},\"iqr_ns\":{d:.2},\"mad_ns\":{d:.2},\"cv_pct\":{d:.3}," ++
                 "\"min_ns\":{d:.2},\"mib_per_s\":{d:.2},\"noisy\":{},\"note\":\"{s}\"}}",
             .{
@@ -973,6 +1420,7 @@ fn writeJson(out: *std.Io.Writer, suite: *const BenchSuite, using_standard: bool
                 row.name,
                 row.bytes,
                 row.matches,
+                row.inner_iters,
                 row.stats.median_ns,
                 row.stats.iqr_ns,
                 row.stats.mad_ns,
@@ -1017,6 +1465,10 @@ pub fn main(init: std.process.Init) !void {
                 opts.warmup = try std.fmt.parseInt(usize, val, 10);
                 warmup_overridden = true;
             }
+        } else if (std.mem.eql(u8, arg, "--min-round-ms")) {
+            if (args_it.next()) |val| {
+                opts.min_round_ms = try std.fmt.parseFloat(f64, val);
+            }
         }
     }
     if (opts.quick) {
@@ -1027,20 +1479,33 @@ pub fn main(init: std.process.Init) !void {
     var corpora = try LoadedCorpora.load(gpa, io, opts);
     defer corpora.deinit();
 
-    // Deterministic 16-pattern (Teddy tier) and 64-pattern (Aho-Corasick tier) sets
+    // Deterministic 16-pattern (Teddy tier) and 64-pattern (Aho-Corasick tier) sets.
+    // Includes real hits present in BOTH `prefilter_fp_trap.txt` (`ERROR_CRITICAL_PANIC`,
+    // `SHERLOCK_HOLMES_TRUE`) and `adversarial_prefilter.txt` (`AKIA`, `ghp_`, `sk_live_`).
+    // Patterns 16..63 use completely distinct 2-byte prefixes/suffixes so `Multi` exceeds
+    // RarePair's 16-rule budget and genuinely dispatches to Aho-Corasick ("ac").
     var pat_bufs: [64][16]u8 = undefined;
     var pat_slices: [64][]const u8 = undefined;
     const seed_pats = [_][]const u8{
-        "Sherlock",   "Moriarty", "Watson",        "AKIAIOSFODNN",
-        "ghp_secret", "sk_live_", "ERROR_TIMEOUT", "FATAL_ABORT",
-        "DEA_HIT",    "DFB_HIT",  "DEB_REAL",      "PREFIX_MATCH",
-        "deadlock",   "overflow", "rejected",      "sentinel",
+        "ERROR_CRITICAL_PANIC", "SHERLOCK_HOLMES_TRUE", "AKIAIOSFODNN", "ghp_secret",
+        "sk_live_",             "AIzaSy",               "xoxb-",        "glpat-",
+        "Sherlock",             "Moriarty",             "Watson",       "deadlock",
+        "overflow",             "rejected",             "sentinel",     "eyJhbGci",
     };
+    const alpha_hi = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    const alpha_lo = "abcdefghijklmnopqrstuvwxyz";
+    const alpha_dg = "0123456789";
     for (0..64) |i| {
         if (i < seed_pats.len) {
             pat_slices[i] = seed_pats[i];
         } else {
-            pat_slices[i] = try std.fmt.bufPrint(&pat_bufs[i], "SIG_RULE_{d:0>4}_X", .{i});
+            const j = i - seed_pats.len;
+            const c0 = alpha_hi[j % alpha_hi.len];
+            const c1 = alpha_lo[(j * 7 + 3) % alpha_lo.len];
+            const c2 = alpha_dg[(j * 3 + 1) % alpha_dg.len];
+            const c3 = alpha_hi[(j * 11 + 5) % alpha_hi.len];
+            const c4 = alpha_lo[(j * 5 + 11) % alpha_lo.len];
+            pat_slices[i] = try std.fmt.bufPrint(&pat_bufs[i], "{c}{c}{c}{c}{c}", .{ c0, c1, c2, c3, c4 });
         }
     }
 

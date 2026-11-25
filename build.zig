@@ -90,7 +90,7 @@ pub fn build(b: *std.Build) void {
         .target = compile_target,
         .optimize = optimize,
         .link_libc = true,
-        .sanitize_thread = false,
+        .sanitize_thread = sanitize_thread,
     });
     cabi_mod.addIncludePath(wg_include);
     cabi_mod.addCSourceFile(.{
@@ -188,8 +188,22 @@ pub fn build(b: *std.Build) void {
     verify_corpus_step.dependOn(&verify_cmd.step);
 
     // -------------------------------------------------------------------------
-    // 6. CLI Output-Parity & ABBA Benchmark Runner (`zig build bench-cli`)
+    // 6. CLI Output-Parity, cache-ctl Self-Test & ABBA Benchmark Runner
     // -------------------------------------------------------------------------
+    const test_cache_ctl_cmd = b.addSystemCommand(&.{
+        "python3",
+        "suites/cli_bench/run_bench.py",
+        "--selftest-cache-ctl",
+    });
+    test_cache_ctl_cmd.setCwd(b.path("."));
+    test_cache_ctl_cmd.step.dependOn(cache_ctl_step);
+
+    const test_cache_ctl_step = b.step(
+        "test-cache-ctl",
+        "Build cache-ctl and run self-test verifying warm/cold mincore and exec JSON",
+    );
+    test_cache_ctl_step.dependOn(&test_cache_ctl_cmd.step);
+
     const bench_cli_cmd = b.addSystemCommand(&.{ "python3", "suites/cli_bench/run_bench.py" });
     bench_cli_cmd.setCwd(b.path("."));
     bench_cli_cmd.addPassthruArgs();
@@ -199,7 +213,7 @@ pub fn build(b: *std.Build) void {
     bench_cli_step.dependOn(&bench_cli_cmd.step);
 
     // -------------------------------------------------------------------------
-    // 7. Compile-Only Check Step (`zig build check`)
+    // 7. Compile-Only Check Step (`zig build check`) & Umbrella (`zig build test-all`)
     // -------------------------------------------------------------------------
     const check_step = b.step("check", "Compile all Zig and C targets without executing tests or benchmarks");
     check_step.dependOn(&conformance_tests.step);
@@ -208,6 +222,18 @@ pub fn build(b: *std.Build) void {
     if (target.result.os.tag == .linux) {
         check_step.dependOn(&cache_ctl.step);
     }
+
+    const test_all_step = b.step(
+        "test-all",
+        "Run full verification umbrella (verify-corpus, test, test-cabi, test-cache-ctl, check)",
+    );
+    test_all_step.dependOn(verify_corpus_step);
+    test_all_step.dependOn(test_step);
+    test_all_step.dependOn(test_cabi_step);
+    if (target.result.os.tag == .linux) {
+        test_all_step.dependOn(test_cache_ctl_step);
+    }
+    test_all_step.dependOn(check_step);
 
     // Enforce architecture compatibility for -Dteddy=... across all build steps.
     if (!teddy_matches) {
@@ -224,6 +250,7 @@ pub fn build(b: *std.Build) void {
         test_cabi_step.dependOn(&fail.step);
         bench_micro_step.dependOn(&fail.step);
         check_step.dependOn(&fail.step);
+        test_all_step.dependOn(&fail.step);
     }
 }
 
