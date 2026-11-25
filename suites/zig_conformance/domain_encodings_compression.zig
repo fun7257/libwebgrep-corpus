@@ -297,16 +297,14 @@ test "Domain 4: All remaining Encoding modes (Latin-1, Windows-1252, GB18030, Sh
 
     // Heuristic `.detect` encoding mode without BOM or charset hint
     {
-        // UTF-8 multilingual: slice .detect finds all 3 matches; streaming .detect tested on clean boundary
-        // (NOTE: streaming .detect on full utf8_multilingual.txt exposes an upstream libwebgrep bug where
-        // Decoder.pullUndecided's 1024-byte sample buffer splits U+03C3 'σ' (0xCF 0x83) across byte 1023..1024
-        // and detectEncoding's validUtf8() does not trim trailing incomplete UTF-8 lead bytes — reported to coordinator.)
+        // UTF-8 multilingual (1,969 B, U+03C3 'σ' split across streaming 1024 B sample boundary):
+        // both slice and streaming `.detect` must find all 3 matches (v0.10.2 regression guard).
         const u8_multi = try helpers.readFixture(gpa, io, "corpus/fixtures/encodings/utf8_multilingual.txt");
         defer gpa.free(u8_multi);
         const exp_zh = try ec.fixtureCount("encodings", "utf8_multilingual.txt", "中文检索测试");
+        try std.testing.expectEqual(@as(u64, 3), exp_zh);
         _ = try expectExactSliceCount(gpa, u8_multi, "中文检索测试", .{ .encoding = .detect, .allocator = gpa }, exp_zh);
-        const u8_short = "2026 中文检索测试 alpha\ncafé 中文检索测试 beta\n";
-        _ = try expectExactStreamCount(gpa, u8_short, "中文检索测试", .{ .encoding = .detect, .allocator = gpa }, 2);
+        _ = try expectExactStreamCount(gpa, u8_multi, "中文检索测试", .{ .encoding = .detect, .allocator = gpa }, exp_zh);
 
         // UTF-32LE / UTF-32BE BOM under .detect
         const exp_t_zh = try ec.getU64(&.{ "encodings", "transcoded_triplet", "counts", "检索引擎" });
@@ -399,9 +397,44 @@ test "Domain 4: All remaining Encoding modes (Latin-1, Windows-1252, GB18030, Sh
             .{},
             try ec.fixtureLineCount("encodings", "utf8_chunk_boundary.txt"),
         )).matched_lines);
-        for ([_][]const u8{ "CHUNK_BOUNDARY_NEEDLE", "中文边界", "🔍" }) |n| {
-            const exp_n = try ec.fixtureCount("encodings", "utf8_chunk_boundary.txt", n);
-            _ = try expectExactSliceCount(gpa, chunk_fix, n, .{}, exp_n);
+        const chunk_checks = [_]struct { needle: []const u8, want: u64 }{
+            .{ .needle = "CHUNK_BOUNDARY_NEEDLE", .want = 5 },
+            .{ .needle = "中文边界", .want = 5 },
+            .{ .needle = "🔍", .want = 7 },
+        };
+        for (chunk_checks) |cc| {
+            const exp_n = try ec.fixtureCount("encodings", "utf8_chunk_boundary.txt", cc.needle);
+            try std.testing.expectEqual(cc.want, exp_n);
+            _ = try expectExactSliceCount(gpa, chunk_fix, cc.needle, .{}, exp_n);
+            _ = try expectExactSliceCount(gpa, chunk_fix, cc.needle, .{ .encoding = .detect, .allocator = gpa }, exp_n);
+            _ = try expectExactStreamCount(gpa, chunk_fix, cc.needle, .{ .encoding = .detect, .allocator = gpa }, exp_n);
+        }
+
+        // Synthetic exact-boundary UTF-8 split regression tests (v0.10.2):
+        // Probe boundaries {1024, 8192} x {2B 'σ', 3B '中', 4B '🔍'} across every mid-codepoint cut
+        // (12 cases) in both slice and streaming `.detect` modes.
+        const probe_boundaries = [_]usize{ 1024, 8192 };
+        const split_chars = [_][]const u8{ "\u{03C3}", "\u{4E2D}", "\u{1F50D}" };
+        const split_tail = "\n边界验证_NEEDLE_UTF8\n";
+        for (probe_boundaries) |boundary| {
+            for (split_chars) |seq| {
+                var cut: usize = 1;
+                while (cut < seq.len) : (cut += 1) {
+                    const prefix_len = boundary - cut;
+                    const buf = try gpa.alloc(u8, prefix_len + seq.len + split_tail.len);
+                    defer gpa.free(buf);
+                    @memset(buf[0..prefix_len], 'a');
+                    @memcpy(buf[prefix_len .. prefix_len + seq.len], seq);
+                    @memcpy(buf[prefix_len + seq.len ..], split_tail);
+                    try std.testing.expect(std.unicode.utf8ValidateSlice(buf));
+
+                    const det_cfg = wg.SearchConfig{ .encoding = .detect, .allocator = gpa };
+                    _ = try expectExactSliceCount(gpa, buf, "边界验证_NEEDLE_UTF8", det_cfg, 1);
+                    _ = try expectExactStreamCount(gpa, buf, "边界验证_NEEDLE_UTF8", det_cfg, 1);
+                    _ = try expectExactSliceCount(gpa, buf, seq, det_cfg, 1);
+                    _ = try expectExactStreamCount(gpa, buf, seq, det_cfg, 1);
+                }
+            }
         }
     }
 }
@@ -900,6 +933,59 @@ test "Domain 5: All 10 Compression codecs (.none/.auto/.gz/.zst/.xz/.bz2/.lz4/.z
             });
             try std.testing.expectEqual(r_plain.matched_lines, r_auto.matched_lines);
             try std.testing.expectEqual(r_plain.matches, r_auto.matches);
+        }
+    }
+
+    // 4. Multi-member RFC 1952 gzip regression (v0.10.2): sample_multimember.txt.gz (3 members, exact 5 matches)
+    {
+        const mm_gz = try helpers.readFixture(gpa, io, "corpus/fixtures/compressed/sample_multimember.txt.gz");
+        defer gpa.free(mm_gz);
+        try std.testing.expectEqual(@as(u64, 5), exp_alpha);
+
+        for ([_]wg.Compression{ .gzip, .auto }) |mode| {
+            var dec_bytes: u64 = 0;
+            var omap = wg.decompress.OffsetMap{};
+            defer omap.deinit(gpa);
+            const decompressed = (try wg.decompress.decompressSlice(
+                gpa,
+                mm_gz,
+                mode,
+                0,
+                64 * 1024 * 1024,
+                100,
+                &dec_bytes,
+                &omap,
+            )) orelse return error.ExpectedDecompression;
+            defer gpa.free(decompressed);
+            try std.testing.expectEqualSlices(u8, plain, decompressed);
+            try std.testing.expectEqual(exp_size, dec_bytes);
+
+            _ = try expectExactSliceCount(gpa, mm_gz, "COMPRESS_NEEDLE_ALPHA", .{
+                .compression = mode,
+                .allocator = gpa,
+            }, exp_alpha);
+            _ = try expectExactStreamCount(gpa, mm_gz, "COMPRESS_NEEDLE_ALPHA", .{
+                .compression = mode,
+            }, exp_alpha);
+
+            var s_slice = helpers.CountEventSink{};
+            const r_slice = try wg.searchSourceSlice(helpers.CountEventSink, &s_slice, "mm.gz", mm_gz, &re_word, .{
+                .compression = mode,
+                .allocator = gpa,
+            });
+            try std.testing.expectEqual(wg.Outcome.complete, r_slice.outcome);
+            try std.testing.expectEqual(r_plain.matched_lines, r_slice.matched_lines);
+            try std.testing.expectEqual(r_plain.matches, r_slice.matches);
+
+            var rdr = std.Io.Reader.fixed(mm_gz);
+            var s_stream = helpers.CountEventSink{};
+            const r_stream = try wg.searchSource(helpers.CountEventSink, gpa, &s_stream, &rdr, "mm.gz", &re_word, .{
+                .compression = mode,
+            });
+            try std.testing.expectEqual(wg.Outcome.complete, r_stream.outcome);
+            try std.testing.expect(r_stream.soft_error == null);
+            try std.testing.expectEqual(r_plain.matched_lines, r_stream.matched_lines);
+            try std.testing.expectEqual(r_plain.matches, r_stream.matches);
         }
     }
 }
