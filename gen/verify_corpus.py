@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Strict statistical quality auditor and SHA-256 manifest verifier for libwebgrep-corpus.
+"""Strict statistical quality auditor and Schema 1.2 manifest verifier for libwebgrep-corpus.
 
-Computes per-file entropy (H1, H2), zstd-3 compression ratio, line-length distribution
-(min, p50, p95, p99, max, mean, stddev, skew), line-ending counts, UTF-8 validity %,
-NUL bytes, top-10 byte share, Zipf unique tokens, encoding round-trip checks, security
-fixture assertions, active expected_counts.json ground-truth validation, query catalog
-validation (--check-queries), bit-for-bit reproducibility checks (--check-repro), and
-SHA-256 cryptographic manifests.
+Computes per-file entropy (H1, H2) over >=16 stratified windows, zstd-3 compression ratio,
+line-length distribution (min, p50, p95, p99, max, mean, stddev, skew), line-ending counts,
+UTF-8 validity %, NUL bytes, top-10 byte share, Zipf unique tokens, encoding round-trip
+checks, security fixture assertions, 100% expected_counts.json ground-truth reconciliation,
+query catalog validation (--check-queries), bit-for-bit reproducibility checks
+(--check-repro), and cross-platform Schema 1.2 cryptographic manifests.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ import hashlib
 import io
 import json
 import math
+import os
 import re
 import shutil
 import struct
@@ -37,10 +38,24 @@ except ImportError:
     _py_zstd = None
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fixtures_gen  # noqa: E402
 import lexicon  # noqa: E402
 
 TOKEN_RE = re.compile(rb"[A-Za-z0-9_\x80-\xff]{2,}")
 CORPUS_LICENSE = "MIT-0 / Synthetic-Zero-PII"
+MANIFEST_SCHEMA_VERSION = "1.2"
+STRATIFIED_WINDOWS = 16
+
+
+def clean_env() -> Dict[str, str]:
+    """Fixed sanitized environment block for deterministic CLI subprocess execution."""
+    return {
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "HOME": os.environ.get("HOME", "/tmp"),
+        "LC_ALL": "C.UTF-8",
+        "LANG": "C.UTF-8",
+        "TZ": "UTC",
+    }
 
 
 def _zstd_compress(data: bytes, level: int = 3) -> bytes:
@@ -69,42 +84,92 @@ def _zstd_decompress(data: bytes) -> bytes:
     return proc.stdout
 
 
+def _count_gzip_members(data: bytes) -> Tuple[int, bytes]:
+    """Decompress a single- or multi-member RFC 1952 gzip stream and count members."""
+    members = 0
+    chunks: List[bytes] = []
+    rem = data
+    while rem:
+        d = zlib.decompressobj(wbits=16 + zlib.MAX_WBITS)
+        chunks.append(d.decompress(rem))
+        chunks.append(d.flush())
+        if not d.eof:
+            raise ValueError("truncated gzip member")
+        members += 1
+        rem = d.unused_data
+    return members, b"".join(chunks)
+
+
+def _count_zstd_frames(data: bytes) -> int:
+    """Return seekable zstd frame count if a seek table footer is present, else 1."""
+    if len(data) >= 17:
+        num_frames, desc, fmagic = struct.unpack("<IBI", data[-9:])
+        if fmagic == 0x8F92EAB1 and desc == 0 and num_frames > 0:
+            st_len = 8 + num_frames * 8 + 9
+            if st_len <= len(data):
+                smagic, sfsize = struct.unpack("<II", data[-st_len : -st_len + 8])
+                if smagic == 0x184D2A5E and sfsize == num_frames * 8 + 9:
+                    return int(num_frames)
+    return 1
+
+
 def _collect_tool_versions() -> Dict[str, str]:
     versions: Dict[str, str] = {"python": sys.version.split()[0]}
-    for tool in ("gzip", "zstd", "xz", "bzip2", "lz4", "brotli"):
+    tool_cmds = (
+        ("gzip", ["gzip", "--version"]),
+        ("zstd", ["zstd", "--version"]),
+        ("xz", ["xz", "--version"]),
+        ("bzip2", ["bzip2", "--help"]),
+        ("lz4", ["lz4", "--version"]),
+        ("brotli", ["brotli", "--version"]),
+    )
+    for tool, cmd in tool_cmds:
         if not shutil.which(tool):
             continue
         try:
             proc = subprocess.run(
-                [tool, "--version"],
+                cmd,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
+                errors="replace",
                 timeout=5,
                 check=False,
             )
-            first = (proc.stdout or "").strip().splitlines()
+            first = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
             if first:
-                versions[tool] = first[0].strip()
+                versions[tool] = first[0]
         except Exception:
             pass
     return versions
 
 
-def _stratified_sample(data: bytes, max_bytes: int) -> bytes:
+def _stratified_windows(data: bytes, max_bytes: int, windows: int = STRATIFIED_WINDOWS) -> List[bytes]:
+    """Extract >=16 evenly spaced windows spanning [0, len(data)) so mid/tail corruption cannot hide."""
     n = len(data)
-    if n <= max_bytes:
-        return data
-    third = max_bytes // 3
-    mid = (n - third) // 2
-    return data[:third] + data[mid : mid + third] + data[n - (max_bytes - 2 * third) :]
+    if n <= max_bytes or windows <= 1:
+        return [data]
+    win_sz = max(1, max_bytes // windows)
+    if win_sz * windows >= n:
+        return [data]
+    span = n - win_sz
+    out: List[bytes] = []
+    for i in range(windows):
+        off = (i * span) // (windows - 1)
+        out.append(data[off : off + win_sz])
+    return out
+
+
+def _stratified_sample(data: bytes, max_bytes: int, windows: int = STRATIFIED_WINDOWS) -> bytes:
+    return b"".join(_stratified_windows(data, max_bytes, windows=windows))
 
 
 def _shannon_h1_and_top10(data: bytes) -> Tuple[float, float]:
     n = len(data)
     if n == 0:
         return 0.0, 0.0
-    sample = data if n <= 4 * 1024 * 1024 else _stratified_sample(data, 2 * 1024 * 1024)
+    sample = data if n <= 4 * 1024 * 1024 else _stratified_sample(data, 2 * 1024 * 1024, STRATIFIED_WINDOWS)
     sn = len(sample)
     counts = [sample.count(b) for b in range(256)]
     h1 = 0.0
@@ -120,19 +185,25 @@ def _shannon_h1_and_top10(data: bytes) -> Tuple[float, float]:
 def _bigram_h2(data: bytes) -> float:
     if len(data) < 2:
         return 0.0
-    sample = _stratified_sample(data, 384 * 1024)
-    n = len(sample) - 1
-    if n <= 0:
+    wins = _stratified_windows(data, 512 * 1024, STRATIFIED_WINDOWS)
+    uni: collections.Counter[int] = collections.Counter()
+    bi: collections.Counter[Tuple[int, int]] = collections.Counter()
+    total_pairs = 0
+    for w in wins:
+        if len(w) < 2:
+            continue
+        uni.update(w[:-1])
+        bi.update(zip(w, w[1:]))
+        total_pairs += len(w) - 1
+    if total_pairs <= 0:
         return 0.0
-    uni = collections.Counter(sample[:-1])
-    bi = collections.Counter(zip(sample, sample[1:]))
     h_joint = 0.0
     for c in bi.values():
-        p = c / n
+        p = c / total_pairs
         h_joint -= p * math.log2(p)
     h_prev = 0.0
     for c in uni.values():
-        p = c / n
+        p = c / total_pairs
         h_prev -= p * math.log2(p)
     return round(max(0.0, h_joint - h_prev), 4)
 
@@ -339,6 +410,145 @@ def _classify_file(rel_posix: str) -> str:
     return "other"
 
 
+def _canonical_zip_digest(data: bytes) -> Tuple[int, str, int]:
+    """Compute compressor-independent (uncompressed_size, sha256, entry_count) over a valid ZIP."""
+    with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
+        infos = sorted(zf.infolist(), key=lambda zi: zi.filename)
+        total_uncomp = 0
+        h = hashlib.sha256()
+        for zi in infos:
+            payload = zf.read(zi.filename)
+            total_uncomp += len(payload)
+            p_sha = hashlib.sha256(payload).hexdigest()
+            h.update(f"{zi.filename}\0{len(payload)}\0{p_sha}\n".encode("utf-8"))
+        return total_uncomp, h.hexdigest(), len(infos)
+
+
+def _count_tar_entries(tar_bytes: bytes) -> int:
+    with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r") as tf:
+        return len(tf.getmembers())
+
+
+def _inspect_compressed_meta(rel: str, data: bytes) -> Optional[Dict[str, Any]]:
+    """Return cross-platform decompressed payload invariants for valid compressed/zip files.
+
+    Intentionally corrupt or encrypted security fixtures return None (they are verified by exact raw SHA-256).
+    """
+    base = rel.rsplit("/", 1)[-1]
+    if base.startswith("corrupt_truncated.") or base == "encrypted_entry.zip":
+        return None
+
+    if rel.endswith(".tar.gz"):
+        members, raw = _count_gzip_members(data)
+        return {
+            "codec": "tar.gz",
+            "uncompressed_size": len(raw),
+            "uncompressed_sha256": hashlib.sha256(raw).hexdigest(),
+            "member_count": members,
+            "entry_count": _count_tar_entries(raw),
+        }
+    if rel.endswith(".tar.zst"):
+        raw = _zstd_decompress(data)
+        return {
+            "codec": "tar.zst",
+            "uncompressed_size": len(raw),
+            "uncompressed_sha256": hashlib.sha256(raw).hexdigest(),
+            "member_count": _count_zstd_frames(data),
+            "entry_count": _count_tar_entries(raw),
+        }
+    if rel.endswith(".tar.xz"):
+        raw = subprocess.run(["xz", "-d", "-c"], input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True).stdout
+        return {
+            "codec": "tar.xz",
+            "uncompressed_size": len(raw),
+            "uncompressed_sha256": hashlib.sha256(raw).hexdigest(),
+            "entry_count": _count_tar_entries(raw),
+        }
+    if rel.endswith(".tar.bz2"):
+        raw = subprocess.run(["bzip2", "-d", "-c"], input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True).stdout
+        return {
+            "codec": "tar.bz2",
+            "uncompressed_size": len(raw),
+            "uncompressed_sha256": hashlib.sha256(raw).hexdigest(),
+            "entry_count": _count_tar_entries(raw),
+        }
+    if rel.endswith(".tar.lz4"):
+        raw = subprocess.run(["lz4", "-d", "-q", "-c"], input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True).stdout
+        return {
+            "codec": "tar.lz4",
+            "uncompressed_size": len(raw),
+            "uncompressed_sha256": hashlib.sha256(raw).hexdigest(),
+            "entry_count": _count_tar_entries(raw),
+        }
+    if rel.endswith(".zip"):
+        uncomp_sz, uncomp_sha, entry_cnt = _canonical_zip_digest(data)
+        return {
+            "codec": "zip",
+            "uncompressed_size": uncomp_sz,
+            "uncompressed_sha256": uncomp_sha,
+            "entry_count": entry_cnt,
+        }
+    if rel.endswith(".gz"):
+        members, raw = _count_gzip_members(data)
+        return {
+            "codec": "gzip",
+            "uncompressed_size": len(raw),
+            "uncompressed_sha256": hashlib.sha256(raw).hexdigest(),
+            "member_count": members,
+        }
+    if rel.endswith(".zst"):
+        raw = _zstd_decompress(data)
+        return {
+            "codec": "zstd",
+            "uncompressed_size": len(raw),
+            "uncompressed_sha256": hashlib.sha256(raw).hexdigest(),
+            "member_count": _count_zstd_frames(data),
+        }
+    if rel.endswith(".xz"):
+        raw = subprocess.run(["xz", "-d", "-c"], input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True).stdout
+        return {
+            "codec": "xz",
+            "uncompressed_size": len(raw),
+            "uncompressed_sha256": hashlib.sha256(raw).hexdigest(),
+        }
+    if rel.endswith(".bz2"):
+        raw = subprocess.run(["bzip2", "-d", "-c"], input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True).stdout
+        return {
+            "codec": "bzip2",
+            "uncompressed_size": len(raw),
+            "uncompressed_sha256": hashlib.sha256(raw).hexdigest(),
+        }
+    if rel.endswith(".lz4"):
+        raw = subprocess.run(["lz4", "-d", "-q", "-c"], input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True).stdout
+        return {
+            "codec": "lz4",
+            "uncompressed_size": len(raw),
+            "uncompressed_sha256": hashlib.sha256(raw).hexdigest(),
+        }
+    if rel.endswith(".br"):
+        raw = subprocess.run(["brotli", "-d", "-c"], input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True).stdout
+        return {
+            "codec": "brotli",
+            "uncompressed_size": len(raw),
+            "uncompressed_sha256": hashlib.sha256(raw).hexdigest(),
+        }
+    if rel.endswith(".zlib"):
+        raw = zlib.decompress(data)
+        return {
+            "codec": "zlib",
+            "uncompressed_size": len(raw),
+            "uncompressed_sha256": hashlib.sha256(raw).hexdigest(),
+        }
+    if rel.endswith(".deflate"):
+        raw = zlib.decompress(data, -15)
+        return {
+            "codec": "deflate",
+            "uncompressed_size": len(raw),
+            "uncompressed_sha256": hashlib.sha256(raw).hexdigest(),
+        }
+    return None
+
+
 def analyze_file(corpus_root: Path, file_path: Path) -> Dict[str, Any]:
     rel = file_path.relative_to(corpus_root).as_posix()
     data = file_path.read_bytes()
@@ -357,10 +567,17 @@ def analyze_file(corpus_root: Path, file_path: Path) -> Dict[str, Any]:
         "multilingual_utf32le", "multilingual_utf32be",
     )
     if is_textish and data:
-        tok_sample = _stratified_sample(data, 1024 * 1024)
-        uniq_tokens = len(set(TOKEN_RE.findall(tok_sample)))
+        tok_set = set()
+        for win in _stratified_windows(data, 1024 * 1024, STRATIFIED_WINDOWS):
+            tok_set.update(TOKEN_RE.findall(win))
+        uniq_tokens = len(tok_set)
     else:
         uniq_tokens = 0
+
+    compressed_meta = _inspect_compressed_meta(rel, data)
+    tar_entry_count: Optional[int] = None
+    if rel.endswith(".tar") and not rel.rsplit("/", 1)[-1].startswith("corrupt_truncated."):
+        tar_entry_count = _count_tar_entries(data)
 
     return {
         "path": rel,
@@ -381,18 +598,99 @@ def analyze_file(corpus_root: Path, file_path: Path) -> Dict[str, Any]:
         "nul_bytes": nul_bytes,
         "top10_byte_share": top10,
         "zipf_unique_tokens": uniq_tokens,
+        "compressed_meta": compressed_meta,
+        "tar_entry_count": tar_entry_count,
     }
 
 
+def _is_uncompressed_text_entry(e: Dict[str, Any]) -> bool:
+    return (
+        e["compressed_meta"] is None
+        and e["category"] not in ("compressed", "archive", "security", "binary")
+    )
+
+
+def _to_manifest_file_entry(e: Dict[str, Any], tier: str) -> Dict[str, Any]:
+    """Serialize compact cross-platform Schema 1.2 per-file manifest record."""
+    cm = e["compressed_meta"]
+    if cm is not None:
+        rec: Dict[str, Any] = {
+            "path": e["path"],
+            "category": e["category"],
+            "codec": cm["codec"],
+            "uncompressed_size": cm["uncompressed_size"],
+            "uncompressed_sha256": cm["uncompressed_sha256"],
+        }
+        if "member_count" in cm:
+            rec["member_count"] = cm["member_count"]
+        if "entry_count" in cm:
+            rec["entry_count"] = cm["entry_count"]
+        if tier == "fixtures":
+            rec["size_bytes"] = e["size_bytes"]
+            rec["sha256"] = e["sha256"]
+            rec["compressed_sha256"] = e["sha256"]
+        else:
+            rec["compressed_size_bytes"] = e["size_bytes"]
+            rec["compressed_sha256"] = e["sha256"]
+        return rec
+
+    rec = {
+        "path": e["path"],
+        "category": e["category"],
+        "size_bytes": e["size_bytes"],
+        "sha256": e["sha256"],
+    }
+    if _is_uncompressed_text_entry(e):
+        rec["line_count"] = e["line_count"]
+        rec["utf8_valid_pct"] = e["utf8_valid_pct"]
+    if e["tar_entry_count"] is not None:
+        rec["entry_count"] = e["tar_entry_count"]
+    return rec
+
+
 def _verify_expected_counts(fx: Path, exp: Dict[str, Any], check) -> None:
-    """Actively cross-verify ground-truth counts and invariants in expected_counts.json against disk."""
+    """Reconcile 100% of expected_counts.json ground-truth keys against files on disk."""
+    expected_top_keys = {
+        "generator_version", "seed", "ext_seed",
+        "encodings", "boundaries", "adversarial", "compressed", "security",
+        "walk_tree", "walk_tree_extended",
+    }
+    check(set(exp.keys()) == expected_top_keys,
+          f"expected_counts.json top-level key mismatch: extra={sorted(set(exp) - expected_top_keys)}, missing={sorted(expected_top_keys - set(exp))}")
+    check(exp.get("generator_version") == lexicon.GENERATOR_VERSION,
+          f"expected_counts generator_version={exp.get('generator_version')!r} != {lexicon.GENERATOR_VERSION!r}")
+    check(exp.get("seed") == fixtures_gen.FIXTURE_SEED,
+          f"expected_counts seed={exp.get('seed')} != {fixtures_gen.FIXTURE_SEED}")
+    check(exp.get("ext_seed") == fixtures_gen.FIXTURE_EXT_SEED,
+          f"expected_counts ext_seed={exp.get('ext_seed')} != {fixtures_gen.FIXTURE_EXT_SEED}")
+
+    # ------------------------------------------------------------------
+    # 1. Encodings (100% of keys)
+    # ------------------------------------------------------------------
     enc_exp = exp.get("encodings", {})
+    checked_enc_keys = set()
+
     utf8_txt = (fx / "encodings/utf8_multilingual.txt").read_text(encoding="utf-8")
-    for tok, want in enc_exp["utf8_multilingual.txt"]["counts"].items():
+    checked_enc_keys.add("utf8_multilingual.txt")
+    u8_meta = enc_exp["utf8_multilingual.txt"]
+    check(len(utf8_txt.splitlines()) == u8_meta["line_count"],
+          f"utf8_multilingual.txt line_count mismatch: got {len(utf8_txt.splitlines())}, want {u8_meta['line_count']}")
+    for tok, want in u8_meta["counts"].items():
         got = utf8_txt.count(tok)
         check(got == want, f"expected_counts utf8_multilingual.txt {tok!r}: got {got}, want {want}")
+    script_preds = {
+        r"\p{Han}+": fixtures_gen._is_han,
+        r"\p{Greek}+": fixtures_gen._is_greek,
+        r"\p{Cyrillic}+": fixtures_gen._is_cyrillic,
+    }
+    for pat, want_sc in u8_meta.get("script_counts", {}).items():
+        check(pat in script_preds, f"unknown script_counts pattern on utf8_multilingual.txt: {pat!r}")
+        if pat in script_preds:
+            got_sc = fixtures_gen._compute_script_counts(utf8_txt, script_preds[pat])
+            check(got_sc == want_sc, f"utf8_multilingual.txt script_counts[{pat!r}]: got {got_sc}, want {want_sc}")
 
     # Canonical transcoded set (v1.0 triplet + v1.1 extended UTF-8 BOM, UTF-16 no-BOM, UTF-32 BOM)
+    checked_enc_keys.update({"transcoded_triplet", "transcoded_extended_files"})
     triplet_decoders = {
         "gbk_sample.txt": ("gbk", b""),
         "utf16le_bom.txt": ("utf-16", b"\xff\xfe"),
@@ -403,6 +701,10 @@ def _verify_expected_counts(fx: Path, exp: Dict[str, Any], check) -> None:
         "utf32le_bom.txt": ("utf-32", b"\xff\xfe\x00\x00"),
         "utf32be_bom.txt": ("utf-32", b"\x00\x00\xfe\xff"),
     }
+    check(enc_exp["transcoded_triplet"]["files"] == ["gbk_sample.txt", "utf16le_bom.txt", "utf16be_bom.txt"],
+          "transcoded_triplet.files mismatch")
+    check(enc_exp["transcoded_extended_files"] == ["utf8_bom.txt", "utf16le_nobom.txt", "utf16be_nobom.txt", "utf32le_bom.txt", "utf32be_bom.txt"],
+          "transcoded_extended_files mismatch")
     canon_ref: Optional[str] = None
     for fname, (codec, bom) in triplet_decoders.items():
         p = fx / "encodings" / fname
@@ -418,11 +720,15 @@ def _verify_expected_counts(fx: Path, exp: Dict[str, Any], check) -> None:
         else:
             check(decoded == canon_ref, f"{fname} decoded text differs from canonical gbk_sample.txt")
     if canon_ref is not None:
+        check(len(canon_ref.splitlines()) == enc_exp["transcoded_triplet"]["line_count"],
+              "transcoded_triplet line_count mismatch")
         for tok, want in enc_exp["transcoded_triplet"]["counts"].items():
             got = canon_ref.count(tok)
             check(got == want, f"expected_counts transcoded_triplet {tok!r}: got {got}, want {want}")
+        for pat, want_sc in enc_exp["transcoded_triplet"].get("script_counts", {}).items():
+            got_sc = fixtures_gen._compute_script_counts(canon_ref, script_preds[pat])
+            check(got_sc == want_sc, f"transcoded_triplet script_counts[{pat!r}]: got {got_sc}, want {want_sc}")
 
-    # Legacy & extended single-encoding fixtures
     legacy_specs = [
         ("latin1_sample.txt", "iso-8859-1"),
         ("gb18030_4byte.txt", "gb18030"),
@@ -435,6 +741,7 @@ def _verify_expected_counts(fx: Path, exp: Dict[str, Any], check) -> None:
         ("utf8_chunk_boundary.txt", "utf-8"),
     ]
     for fname, codec in legacy_specs:
+        checked_enc_keys.add(fname)
         meta = enc_exp.get(fname)
         check(meta is not None, f"expected_counts missing key encodings.{fname}")
         if meta is None:
@@ -442,43 +749,310 @@ def _verify_expected_counts(fx: Path, exp: Dict[str, Any], check) -> None:
         raw = (fx / "encodings" / fname).read_bytes()
         txt = raw.decode(codec)
         check(raw == txt.encode(codec), f"{fname} failed lossless {codec} round-trip")
+        check(len(txt.splitlines()) == meta["line_count"],
+              f"{fname} line_count={len(txt.splitlines())} != {meta['line_count']}")
+        if "size_bytes" in meta:
+            check(len(raw) == meta["size_bytes"], f"{fname} size_bytes={len(raw)} != {meta['size_bytes']}")
         for tok, want in meta["counts"].items():
             got = txt.count(tok)
             check(got == want, f"expected_counts {fname} {tok!r}: got {got}, want {want}")
 
-    # Verify utf8_chunk_boundary.txt actually straddles each recorded offset with a continuation byte
     cb_raw = (fx / "encodings/utf8_chunk_boundary.txt").read_bytes()
     for off in enc_exp["utf8_chunk_boundary.txt"]["straddle_offsets"]:
         check(0x80 <= cb_raw[off] <= 0xBF, f"utf8_chunk_boundary.txt offset {off} is not a UTF-8 continuation byte (0x{cb_raw[off]:02x})")
 
-    # Malformed UTF-8
+    checked_enc_keys.add("malformed_utf8.bin")
     mal_raw = (fx / "encodings/malformed_utf8.bin").read_bytes()
+    mal_meta = enc_exp["malformed_utf8.bin"]
     _, mal_inv = _utf8_validity(mal_raw)
-    check(mal_inv == enc_exp["malformed_utf8.bin"]["invalid_byte_positions"],
-          f"malformed_utf8.bin invalid_byte_positions={mal_inv} != {enc_exp['malformed_utf8.bin']['invalid_byte_positions']}")
-    check(mal_raw.count(b"VALID_NEEDLE_OK") == enc_exp["malformed_utf8.bin"]["counts"]["VALID_NEEDLE_OK"],
+    mal_lines = mal_raw.splitlines()
+    mal_bad_lines = sum(1 for ln in mal_lines if _utf8_validity(ln)[1] > 0)
+    check(len(mal_lines) == mal_meta["line_count"], f"malformed_utf8.bin line_count={len(mal_lines)} != {mal_meta['line_count']}")
+    check(mal_bad_lines == mal_meta["malformed_lines"], f"malformed_utf8.bin malformed_lines={mal_bad_lines} != {mal_meta['malformed_lines']}")
+    check(mal_inv == mal_meta["invalid_byte_positions"],
+          f"malformed_utf8.bin invalid_byte_positions={mal_inv} != {mal_meta['invalid_byte_positions']}")
+    check(mal_raw.count(b"VALID_NEEDLE_OK") == mal_meta["counts"]["VALID_NEEDLE_OK"],
           "malformed_utf8.bin VALID_NEEDLE_OK count mismatch")
+    check(set(enc_exp.keys()) == checked_enc_keys,
+          f"Unreconciled encodings keys: {sorted(set(enc_exp.keys()) - checked_enc_keys)}")
 
-    # Boundaries
+    # ------------------------------------------------------------------
+    # 2. Boundaries (100% of keys, including empty, single_byte, blank_lines, dense_matches_line)
+    # ------------------------------------------------------------------
     bnd_exp = exp.get("boundaries", {})
-    for fname in ("crlf_mixed.txt", "long_lines.txt", "binary_early_nul.bin", "binary_late_nul.bin",
-                  "null_data_records.bin", "cr_only_mixed.txt", "buffer_edge_lines.txt", "binary_nul_64k_edge.bin"):
+    checked_bnd_keys = set()
+
+    for fname in ("empty.txt", "single_byte.txt"):
+        checked_bnd_keys.add(fname)
         raw = (fx / "boundaries" / fname).read_bytes()
-        for tok, want in bnd_exp[fname]["counts"].items():
+        n_lines, _, _, _, _ = _line_stats(raw, "boundary")
+        check(len(raw) == bnd_exp[fname]["size_bytes"], f"boundaries/{fname} size_bytes mismatch")
+        check(n_lines == bnd_exp[fname]["line_count"], f"boundaries/{fname} line_count mismatch")
+
+    checked_bnd_keys.add("blank_lines.txt")
+    blank_raw = (fx / "boundaries/blank_lines.txt").read_bytes()
+    b_lines, b_crlf, b_lf, _, _ = _line_stats(blank_raw, "boundary")
+    check(b_lines == bnd_exp["blank_lines.txt"]["line_count"], "blank_lines.txt line_count mismatch")
+    check(b_crlf == bnd_exp["blank_lines.txt"]["crlf_lines"], "blank_lines.txt crlf_lines mismatch")
+    check(b_lf == bnd_exp["blank_lines.txt"]["lf_lines"], "blank_lines.txt lf_lines mismatch")
+
+    checked_bnd_keys.add("dense_matches_line.txt")
+    dense_txt = (fx / "boundaries/dense_matches_line.txt").read_text(encoding="ascii")
+    dense_meta = bnd_exp["dense_matches_line.txt"]
+    check(len(dense_txt.splitlines()) == dense_meta["line_count"], "dense_matches_line.txt line_count mismatch")
+    check(dense_txt.count("DENSE_TOK") == dense_meta["counts"]["DENSE_TOK"], "dense_matches_line.txt DENSE_TOK mismatch")
+    aba_non_ov = len(re.findall(r"aba", dense_txt))
+    check(aba_non_ov == dense_meta["counts"]["aba_non_overlapping"],
+          f"dense_matches_line.txt aba_non_overlapping: got {aba_non_ov}, want {dense_meta['counts']['aba_non_overlapping']}")
+
+    for fname in (
+        "crlf_mixed.txt", "long_lines.txt", "binary_early_nul.bin", "binary_late_nul.bin",
+        "null_data_records.bin", "cr_only_mixed.txt", "buffer_edge_lines.txt", "binary_nul_64k_edge.bin",
+    ):
+        checked_bnd_keys.add(fname)
+        meta = bnd_exp[fname]
+        raw = (fx / "boundaries" / fname).read_bytes()
+        for tok, want in meta["counts"].items():
             got = raw.count(tok.encode("utf-8"))
             check(got == want, f"expected_counts boundaries/{fname} {tok!r}: got {got}, want {want}")
-        if "first_nul_offset" in bnd_exp[fname]:
+        if "first_nul_offset" in meta:
             got_off = raw.find(b"\x00")
-            check(got_off == bnd_exp[fname]["first_nul_offset"],
-                  f"boundaries/{fname} NUL offset={got_off} != {bnd_exp[fname]['first_nul_offset']}")
+            check(got_off == meta["first_nul_offset"],
+                  f"boundaries/{fname} NUL offset={got_off} != {meta['first_nul_offset']}")
+        if "line_count" in meta:
+            n_lines, crlf, lf, trailing_nl, _ = _line_stats(raw, "boundary")
+            check(n_lines == meta["line_count"], f"boundaries/{fname} line_count={n_lines} != {meta['line_count']}")
+            if "crlf_lines" in meta:
+                check(crlf == meta["crlf_lines"], f"boundaries/{fname} crlf_lines mismatch")
+            if "lf_lines" in meta:
+                check(lf == meta["lf_lines"], f"boundaries/{fname} lf_lines mismatch")
+            if "trailing_newline" in meta:
+                check(trailing_nl == meta["trailing_newline"], f"boundaries/{fname} trailing_newline mismatch")
+        if "line_lengths" in meta:
+            got_lens = [len(ln) for ln in raw.splitlines()]
+            check(got_lens == meta["line_lengths"], f"boundaries/{fname} line_lengths mismatch")
+        if "record_count" in meta:
+            recs = raw.split(b"\x00")
+            if raw.endswith(b"\x00"):
+                recs.pop()
+            check(len(recs) == meta["record_count"], f"boundaries/{fname} record_count={len(recs)} != {meta['record_count']}")
+    check(set(bnd_exp.keys()) == checked_bnd_keys,
+          f"Unreconciled boundaries keys: {sorted(set(bnd_exp.keys()) - checked_bnd_keys)}")
 
-    # Adversarial
+    # ------------------------------------------------------------------
+    # 3. Adversarial (100% of keys, including ReDoS & multiline regex ground truth)
+    # ------------------------------------------------------------------
     adv_exp = exp.get("adversarial", {})
+    checked_adv_keys = set()
     for fname in ("redos_traps.txt", "redos_extended.txt", "prefilter_fp_trap.txt", "multiline_blocks.txt"):
+        checked_adv_keys.add(fname)
+        meta = adv_exp[fname]
         txt = (fx / "adversarial" / fname).read_text(encoding="utf-8")
-        for tok, want in adv_exp[fname]["counts"].items():
+        lines = txt.splitlines()
+        check(len(lines) == meta["line_count"], f"adversarial/{fname} line_count={len(lines)} != {meta['line_count']}")
+        for tok, want in meta["counts"].items():
             got = txt.count(tok)
             check(got == want, f"expected_counts adversarial/{fname} {tok!r}: got {got}, want {want}")
+        if fname in ("redos_traps.txt", "redos_extended.txt"):
+            got_redos = fixtures_gen._compute_redos_ground_truth(lines)
+            check(got_redos == meta.get("regex_matches"),
+                  f"adversarial/{fname} regex_matches mismatch: got {got_redos}, want {meta.get('regex_matches')}")
+        elif fname == "multiline_blocks.txt":
+            got_ml = fixtures_gen._compute_multiline_ground_truth(txt)
+            check(got_ml == meta.get("regex_matches"),
+                  f"adversarial/{fname} regex_matches mismatch: got {got_ml}, want {meta.get('regex_matches')}")
+    check(set(adv_exp.keys()) == checked_adv_keys,
+          f"Unreconciled adversarial keys: {sorted(set(adv_exp.keys()) - checked_adv_keys)}")
+
+    # ------------------------------------------------------------------
+    # 4. Compressed & Archives (100% of keys)
+    # ------------------------------------------------------------------
+    cmp_exp = exp.get("compressed", {})
+    checked_cmp_keys = set()
+
+    checked_cmp_keys.add("sample.txt")
+    sample_raw = (fx / "compressed/sample.txt").read_bytes()
+    sample_txt = sample_raw.decode("utf-8")
+    sm = cmp_exp["sample.txt"]
+    check(len(sample_raw) == sm["size_bytes"], "compressed/sample.txt size_bytes mismatch")
+    check(len(sample_txt.splitlines()) == sm["line_count"], "compressed/sample.txt line_count mismatch")
+    for tok, want in sm["counts"].items():
+        check(sample_txt.count(tok) == want, f"compressed/sample.txt {tok!r} mismatch")
+    for pat, want_rm in sm.get("regex_matches", {}).items():
+        got_rm = fixtures_gen._compute_line_regex_counts(sample_txt, pat)
+        check(got_rm == want_rm, f"compressed/sample.txt regex_matches[{pat!r}] mismatch: got {got_rm}, want {want_rm}")
+
+    for cname in ("sample.txt.zlib", "sample.txt.deflate", "sample.txt.br"):
+        checked_cmp_keys.add(cname)
+        cmeta = cmp_exp[cname]
+        craw = (fx / "compressed" / cname).read_bytes()
+        check(len(craw) == cmeta["size_bytes"], f"compressed/{cname} size_bytes mismatch")
+        check(len(sample_raw) == cmeta["decompressed_bytes"], f"compressed/{cname} decompressed_bytes mismatch")
+
+    checked_cmp_keys.add("sample_multimember.txt.gz")
+    mm_members, mm_dec = _count_gzip_members((fx / "compressed/sample_multimember.txt.gz").read_bytes())
+    check(mm_members == cmp_exp["sample_multimember.txt.gz"]["members"], f"sample_multimember.txt.gz members={mm_members}")
+    check(len(mm_dec) == cmp_exp["sample_multimember.txt.gz"]["decompressed_bytes"], "sample_multimember.txt.gz decompressed_bytes mismatch")
+
+    checked_cmp_keys.add("sample_seekable.txt.zst")
+    sz_raw = (fx / "compressed/sample_seekable.txt.zst").read_bytes()
+    sz_meta = cmp_exp["sample_seekable.txt.zst"]
+    check(len(sz_raw) == sz_meta["size_bytes"], "sample_seekable.txt.zst size_bytes mismatch")
+    check(_count_zstd_frames(sz_raw) == sz_meta["frames"], "sample_seekable.txt.zst frames mismatch")
+    check(len(_zstd_decompress(sz_raw)) == sz_meta["decompressed_bytes"], "sample_seekable.txt.zst decompressed_bytes mismatch")
+
+    checked_cmp_keys.update({"archive_entries", "archive_long_path_len", "archive_needle_count", "archive.tar", "archive_pax.tar"})
+    for tname in ("archive.tar", "archive_pax.tar"):
+        tmeta = cmp_exp[tname]
+        with tarfile.open(fx / "compressed" / tname, "r") as tf:
+            members = [m for m in tf.getmembers() if m.isfile()]
+            check(len(members) == tmeta["entries"] == cmp_exp["archive_entries"], f"{tname} entry count mismatch")
+            max_len = max(len(m.name) for m in members)
+            check(max_len == cmp_exp["archive_long_path_len"], f"{tname} long path len={max_len} != {cmp_exp['archive_long_path_len']}")
+            texts = [tf.extractfile(m).read().decode("utf-8") for m in members]
+            for tok, want in tmeta["counts"].items():
+                got = sum(t.count(tok) for t in texts)
+                check(got == want, f"{tname} count[{tok!r}]={got} != {want}")
+            if "archive_needle_count" in tmeta:
+                check(tmeta["archive_needle_count"] == cmp_exp["archive_needle_count"], f"{tname} archive_needle_count mismatch")
+            for pat, want_rm in tmeta["regex_matches"].items():
+                got_m = sum(fixtures_gen._compute_line_regex_counts(t, pat)["matches"] for t in texts)
+                got_ml = sum(fixtures_gen._compute_line_regex_counts(t, pat)["matched_lines"] for t in texts)
+                check({"matches": got_m, "matched_lines": got_ml} == want_rm, f"{tname} regex_matches[{pat!r}] mismatch")
+
+    checked_cmp_keys.update({"nested_zip_inner_tar_gz", "nested_depth3.zip"})
+    with zipfile.ZipFile(fx / "compressed/nested.zip", "r") as zf:
+        check(cmp_exp["nested_zip_inner_tar_gz"] in zf.namelist(), "nested.zip missing recorded inner tar.gz")
+    nd3_meta = cmp_exp["nested_depth3.zip"]
+    check(nd3_meta["depth"] == 3, "nested_depth3.zip depth != 3")
+    with zipfile.ZipFile(fx / "compressed/nested_depth3.zip", "r") as zf0:
+        d1 = zf0.read("top.txt").decode("utf-8")
+        with zipfile.ZipFile(io.BytesIO(zf0.read("level1.zip")), "r") as zf1:
+            d2 = zf1.read("mid.txt").decode("utf-8")
+            with tarfile.open(fileobj=io.BytesIO(gzip.decompress(zf1.read("level2.tar.gz"))), mode="r") as tf2:
+                d3 = tf2.extractfile("deep/leaf.txt").read().decode("utf-8")
+    all_d = d1 + d2 + d3
+    for tok, want in nd3_meta["counts"].items():
+        check(all_d.count(tok) == want, f"nested_depth3.zip {tok!r} count mismatch")
+    check(set(cmp_exp.keys()) == checked_cmp_keys,
+          f"Unreconciled compressed keys: {sorted(set(cmp_exp.keys()) - checked_cmp_keys)}")
+
+    # ------------------------------------------------------------------
+    # 5. Security (100% of keys)
+    # ------------------------------------------------------------------
+    sec_exp = exp.get("security", {})
+    checked_sec_keys = set()
+
+    for bname, dec_fn in (
+        ("zip_bomb.gz", lambda b: gzip.decompress(b)),
+        ("zip_bomb.zst", lambda b: _zstd_decompress(b)),
+        ("zip_bomb.zip", lambda b: zipfile.ZipFile(io.BytesIO(b), "r").read("bomb.txt")),
+    ):
+        checked_sec_keys.add(bname)
+        bmeta = sec_exp[bname]
+        braw = (fx / "security" / bname).read_bytes()
+        bdec = dec_fn(braw)
+        check(len(braw) == bmeta["compressed_bytes"], f"security/{bname} compressed_bytes mismatch")
+        check(len(bdec) == bmeta["decompressed_bytes"], f"security/{bname} decompressed_bytes mismatch")
+        check(round(len(bdec) / len(braw), 2) == bmeta["compression_ratio"], f"security/{bname} compression_ratio mismatch")
+
+    checked_sec_keys.add("zip_slip.tar")
+    with tarfile.open(fx / "security/zip_slip.tar", "r") as tf:
+        ms = tf.getmembers()
+        syms = [m for m in ms if m.issym()]
+        safe = [m for m in ms if m.isfile() and m.name.startswith("safe/")]
+        mal = [m for m in ms if m.isfile() and not m.name.startswith("safe/")]
+        check(len(syms) == sec_exp["zip_slip.tar"]["symlink_entries"], "zip_slip.tar symlink_entries mismatch")
+        check(len(safe) == sec_exp["zip_slip.tar"]["safe_entries"], "zip_slip.tar safe_entries mismatch")
+        check(len(mal) == sec_exp["zip_slip.tar"]["malicious_entries"], "zip_slip.tar malicious_entries mismatch")
+
+    checked_sec_keys.add("zip_slip.zip")
+    with zipfile.ZipFile(fx / "security/zip_slip.zip", "r") as zf:
+        infos = zf.infolist()
+        syms = [zi for zi in infos if ((zi.external_attr >> 16) & 0o170000) == 0o120000]
+        safe = [zi for zi in infos if zi.filename.startswith("safe/")]
+        mal = [zi for zi in infos if zi not in syms and zi not in safe]
+        check(len(syms) == sec_exp["zip_slip.zip"]["symlink_entries"], "zip_slip.zip symlink_entries mismatch")
+        check(len(safe) == sec_exp["zip_slip.zip"]["safe_entries"], "zip_slip.zip safe_entries mismatch")
+        check(len(mal) == sec_exp["zip_slip.zip"]["malicious_entries"], "zip_slip.zip malicious_entries mismatch")
+
+    checked_sec_keys.add("zip_slip_hardlink.tar")
+    with tarfile.open(fx / "security/zip_slip_hardlink.tar", "r") as tf:
+        ms = tf.getmembers()
+        lnks = [m for m in ms if m.islnk()]
+        safe = [m for m in ms if m.isfile() and m.name.startswith("safe/")]
+        mal = [m for m in ms if m.isfile() and not m.name.startswith("safe/")]
+        check(len(lnks) == sec_exp["zip_slip_hardlink.tar"]["hardlink_entries"], "zip_slip_hardlink.tar hardlink_entries mismatch")
+        check(len(safe) == sec_exp["zip_slip_hardlink.tar"]["safe_entries"], "zip_slip_hardlink.tar safe_entries mismatch")
+        check(len(mal) == sec_exp["zip_slip_hardlink.tar"]["malicious_entries"], "zip_slip_hardlink.tar malicious_entries mismatch")
+
+    for cname in (
+        "corrupt_truncated.gz", "corrupt_truncated.zst", "corrupt_truncated.xz",
+        "corrupt_truncated.bz2", "corrupt_truncated.lz4", "corrupt_truncated.br",
+        "corrupt_truncated.zlib", "corrupt_truncated.tar", "corrupt_truncated.zip",
+    ):
+        checked_sec_keys.add(cname)
+        craw = (fx / "security" / cname).read_bytes()
+        check(len(craw) == sec_exp[cname]["size_bytes"], f"security/{cname} size_bytes mismatch")
+
+    checked_sec_keys.add("encrypted_entry.zip")
+    enc_meta = sec_exp["encrypted_entry.zip"]
+    enc_raw = (fx / "security/encrypted_entry.zip").read_bytes()
+    check(len(enc_raw) == enc_meta["size_bytes"], "security/encrypted_entry.zip size_bytes mismatch")
+    with zipfile.ZipFile(io.BytesIO(enc_raw), "r") as zf:
+        infos = zf.infolist()
+        check(len(infos) == enc_meta["entries"], "encrypted_entry.zip entries mismatch")
+        check((infos[0].flag_bits & 0x0001) == enc_meta["flag_bits"], "encrypted_entry.zip flag_bits mismatch")
+        check(infos[0].compress_type == enc_meta["compress_type"], "encrypted_entry.zip compress_type mismatch")
+
+    checked_sec_keys.add("many_entries.tar")
+    me_meta = sec_exp["many_entries.tar"]
+    with tarfile.open(fx / "security/many_entries.tar", "r") as tf:
+        ms = [m for m in tf.getmembers() if m.isfile()]
+        check(len(ms) == me_meta["entry_count"], "many_entries.tar entry_count mismatch")
+        for tok, want in me_meta["counts"].items():
+            got = sum(tf.extractfile(m).read().decode("utf-8").count(tok) for m in ms)
+            check(got == want, f"many_entries.tar {tok!r}={got} != {want}")
+    check(set(sec_exp.keys()) == checked_sec_keys,
+          f"Unreconciled security keys: {sorted(set(sec_exp.keys()) - checked_sec_keys)}")
+
+    # ------------------------------------------------------------------
+    # 6. Walk Trees (100% disk walk reconciliation)
+    # ------------------------------------------------------------------
+    wt_dir = fx / "walk_tree"
+    wt_exp = exp["walk_tree"]
+    wt_disk = sorted(p.relative_to(wt_dir).as_posix() for p in wt_dir.rglob("*") if p.is_file())
+    wt_vis = wt_exp["visible_default_files"]
+    wt_ign = wt_exp["ignored_files"]
+    wt_dot = wt_exp["dotfiles"]
+    check(len(wt_vis) == wt_exp["visible_default_count"], "walk_tree visible_default_count mismatch")
+    check(sorted(wt_vis + wt_ign + wt_dot) == wt_disk,
+          f"walk_tree disk file partition mismatch: disk={len(wt_disk)}, listed={len(wt_vis) + len(wt_ign) + len(wt_dot)}")
+    wt_needle_hits = sum(1 for rel in wt_vis if b"WALK_TREE_NEEDLE" in (wt_dir / rel).read_bytes())
+    check(wt_needle_hits == wt_exp["needle_in_visible_default"],
+          f"walk_tree needle_in_visible_default={wt_needle_hits} != {wt_exp['needle_in_visible_default']}")
+    for drel in wt_dot:
+        check(any(part.startswith(".") for part in Path(drel).parts), f"walk_tree dotfile {drel!r} has no dot component")
+
+    wte_dir = fx / "walk_tree_extended"
+    wte_exp = exp["walk_tree_extended"]
+    wte_disk = sorted(p.relative_to(wte_dir).as_posix() for p in wte_dir.rglob("*") if p.is_file())
+    wte_vis_all = wte_exp["visible_default_all_files"]
+    wte_vis_txt = wte_exp["visible_default_text_files"]
+    wte_ign = wte_exp["ignored_files"]
+    wte_hid = wte_exp["hidden_files"]
+    check(len(wte_vis_all) == wte_exp["visible_default_all_count"], "walk_tree_extended visible_default_all_count mismatch")
+    check(sorted(wte_vis_all + wte_ign + wte_hid) == wte_disk,
+          f"walk_tree_extended disk file partition mismatch: disk={len(wte_disk)}")
+    check(sorted(wte_vis_txt + ["visible_binary.bin"]) == sorted(wte_vis_all),
+          "walk_tree_extended visible_default_text_files + visible_binary.bin != visible_default_all_files")
+    wte_needle_hits = sum(1 for rel in wte_vis_txt if b"WALK_EXT_NEEDLE" in (wte_dir / rel).read_bytes())
+    check(wte_needle_hits == wte_exp["needle_in_visible_text_files"],
+          f"walk_tree_extended needle_in_visible_text_files={wte_needle_hits} != {wte_exp['needle_in_visible_text_files']}")
+    check((wte_dir / "big_visible.txt").stat().st_size == wte_exp["big_visible_size_bytes"],
+          "walk_tree_extended big_visible_size_bytes mismatch")
+    check(b"\x00" in (wte_dir / "visible_binary.bin").read_bytes(),
+          "walk_tree_extended visible_binary.bin missing NUL byte")
 
 
 def _verify_tier_gates(corpus_root: Path, tier: str, entries: List[Dict[str, Any]]) -> List[str]:
@@ -532,7 +1106,7 @@ def _verify_tier_gates(corpus_root: Path, tier: str, entries: List[Dict[str, Any
         with tarfile.open(fx / "security/many_entries.tar", "r") as tf:
             check(len(tf.getmembers()) == 250, f"many_entries.tar entry count != 250 ({len(tf.getmembers())})")
 
-        # Corrupt truncated codecs & archives must fail cleanly
+        # Corrupt truncated codecs & archives + encrypted zip must fail cleanly
         def must_fail(label: str, fn) -> None:
             failed = False
             try:
@@ -546,8 +1120,11 @@ def _verify_tier_gates(corpus_root: Path, tier: str, entries: List[Dict[str, Any
         must_fail("corrupt_truncated.xz", lambda: subprocess.run(["xz", "-d", "-c"], input=(fx / "security/corrupt_truncated.xz").read_bytes(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True))
         must_fail("corrupt_truncated.bz2", lambda: subprocess.run(["bzip2", "-d", "-c"], input=(fx / "security/corrupt_truncated.bz2").read_bytes(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True))
         must_fail("corrupt_truncated.lz4", lambda: subprocess.run(["lz4", "-d", "-q", "-c"], input=(fx / "security/corrupt_truncated.lz4").read_bytes(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True))
+        must_fail("corrupt_truncated.br", lambda: subprocess.run(["brotli", "-d", "-c"], input=(fx / "security/corrupt_truncated.br").read_bytes(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True))
+        must_fail("corrupt_truncated.zlib", lambda: zlib.decompress((fx / "security/corrupt_truncated.zlib").read_bytes()))
         must_fail("corrupt_truncated.tar", lambda: tarfile.open(fx / "security/corrupt_truncated.tar", "r").getmembers())
         must_fail("corrupt_truncated.zip", lambda: zipfile.ZipFile(fx / "security/corrupt_truncated.zip", "r").testzip())
+        must_fail("encrypted_entry.zip", lambda: zipfile.ZipFile(fx / "security/encrypted_entry.zip", "r").read("secret_encrypted.txt"))
 
         # Non-corrupt compressed fixtures round-trip cleanly to sample.txt
         ref = (fx / "compressed/sample.txt").read_bytes()
@@ -696,8 +1273,9 @@ def _verify_tier_gates(corpus_root: Path, tier: str, entries: List[Dict[str, Any
         gz_sub = gzip.decompress((cmp_dir / "prose_en_sub.txt.gz").read_bytes())
         check(prose_p.read_bytes().startswith(gz_sub), f"{base}/compressed_standard/prose_en_sub.txt.gz is not exact prefix of prose_en.txt")
         if (cmp_dir / "prose_en_sub_multimember.txt.gz").exists():
-            check(gzip.decompress((cmp_dir / "prose_en_sub_multimember.txt.gz").read_bytes()) == gz_sub,
-                  f"{base}/compressed_standard/prose_en_sub_multimember.txt.gz mismatch")
+            mm_cnt, mm_raw = _count_gzip_members((cmp_dir / "prose_en_sub_multimember.txt.gz").read_bytes())
+            check(mm_cnt == 3 and mm_raw == gz_sub,
+                  f"{base}/compressed_standard/prose_en_sub_multimember.txt.gz mismatch (members={mm_cnt})")
         check(_zstd_decompress((cmp_dir / "prose_en_sub.txt.zst").read_bytes()) == gz_sub, f"{base}/compressed_standard/prose_en_sub.txt.zst mismatch")
         check(subprocess.run(["xz", "-d", "-c"], input=(cmp_dir / "prose_en_sub.txt.xz").read_bytes(), stdout=subprocess.PIPE, check=True).stdout == gz_sub,
               f"{base}/compressed_standard/prose_en_sub.txt.xz mismatch")
@@ -725,6 +1303,7 @@ def verify_tier(
     tier: str,
     write_manifest: bool,
     check_manifest: bool,
+    strict_compressed_hash: bool = False,
 ) -> Tuple[bool, Dict[str, Any]]:
     t0 = time.perf_counter()
     target_dir = (corpus_root / "fixtures") if tier == "fixtures" else (corpus_root / "generated" / tier)
@@ -763,19 +1342,47 @@ def verify_tier(
             "utf8_valid_pct": min(e["utf8_valid_pct"] for e in code_entries),
         }
 
+    manifest_files = [_to_manifest_file_entry(e, tier) for e in entries]
+    major_stats = (
+        [
+            {
+                "path": e["path"],
+                "category": e["category"],
+                "size_bytes": e["size_bytes"],
+                "line_count": e["line_count"],
+                "shannon_h1": e["shannon_h1"],
+                "bigram_h2": e["bigram_h2"],
+                "line_p50": e["line_len"]["p50"],
+                "line_p95": e["line_len"]["p95"],
+                "line_stddev": e["line_len"]["stddev"],
+                "utf8_valid_pct": e["utf8_valid_pct"],
+                "zipf_unique_tokens": e["zipf_unique_tokens"],
+            }
+            for e in entries
+            if e["category"] in ("prose", "logs", "multilingual_utf8", "multilingual_gbk", "multilingual_utf16le", "adversarial")
+        ]
+        if tier != "fixtures"
+        else []
+    )
+
     manifest_path = corpus_root / "manifests" / f"{tier}.manifest.json"
     manifest_obj: Dict[str, Any] = {
-        "schema_version": "1.1",
+        "schema_version": MANIFEST_SCHEMA_VERSION,
         "tier": tier,
         "license": CORPUS_LICENSE,
         "generator_version": lexicon.GENERATOR_VERSION,
         "seed": fixtures_gen_seed(tier),
+    }
+    if tier == "fixtures":
+        manifest_obj["ext_seed"] = fixtures_gen.FIXTURE_EXT_SEED
+    manifest_obj.update({
         "tool_versions": _collect_tool_versions(),
         "file_count": len(entries),
         "total_bytes": sum(e["size_bytes"] for e in entries),
         "code_tree_summary": code_summary,
-        "files": entries,
-    }
+        "major_file_stats": major_stats if major_stats else None,
+        "files": manifest_files,
+    })
 
     if check_manifest:
         if not manifest_path.exists():
@@ -783,7 +1390,7 @@ def verify_tier(
         else:
             ref = json.loads(manifest_path.read_text(encoding="utf-8"))
             ref_map = {f["path"]: f for f in ref.get("files", [])}
-            cur_map = {f["path"]: f for f in entries}
+            cur_map = {f["path"]: f for f in manifest_files}
             if set(ref_map.keys()) != set(cur_map.keys()):
                 missing = sorted(set(ref_map) - set(cur_map))
                 extra = sorted(set(cur_map) - set(ref_map))
@@ -792,12 +1399,37 @@ def verify_tier(
                 cur_f = cur_map.get(path_k)
                 if cur_f is None:
                     continue
-                if cur_f["sha256"] != ref_f["sha256"] or cur_f["size_bytes"] != ref_f["size_bytes"]:
-                    gate_errors.append(
-                        f"SHA-256/size mismatch for {path_k}: "
-                        f"expected {ref_f['sha256'][:12]}({ref_f['size_bytes']}), "
-                        f"got {cur_f['sha256'][:12]}({cur_f['size_bytes']})"
-                    )
+                is_compressed_ref = "uncompressed_sha256" in ref_f
+                if is_compressed_ref:
+                    for key in ("codec", "uncompressed_size", "uncompressed_sha256", "member_count", "entry_count"):
+                        if key in ref_f and cur_f.get(key) != ref_f.get(key):
+                            gate_errors.append(
+                                f"Manifest {key} mismatch for {path_k}: "
+                                f"expected {ref_f.get(key)!r}, got {cur_f.get(key)!r}"
+                            )
+                    if tier == "fixtures" or strict_compressed_hash:
+                        ref_csha = ref_f.get("compressed_sha256", ref_f.get("sha256"))
+                        cur_csha = cur_f.get("compressed_sha256", cur_f.get("sha256"))
+                        ref_csz = ref_f.get("size_bytes", ref_f.get("compressed_size_bytes"))
+                        cur_csz = cur_f.get("size_bytes", cur_f.get("compressed_size_bytes"))
+                        if cur_csha != ref_csha or cur_csz != ref_csz:
+                            gate_errors.append(
+                                f"Compressed SHA-256/size mismatch for {path_k}: "
+                                f"expected {str(ref_csha)[:12]}({ref_csz}), got {str(cur_csha)[:12]}({cur_csz})"
+                            )
+                else:
+                    if cur_f.get("sha256") != ref_f.get("sha256") or cur_f.get("size_bytes") != ref_f.get("size_bytes"):
+                        gate_errors.append(
+                            f"SHA-256/size mismatch for {path_k}: "
+                            f"expected {str(ref_f.get('sha256'))[:12]}({ref_f.get('size_bytes')}), "
+                            f"got {str(cur_f.get('sha256'))[:12]}({cur_f.get('size_bytes')})"
+                        )
+                    for key in ("line_count", "utf8_valid_pct", "entry_count"):
+                        if key in ref_f and cur_f.get(key) != ref_f.get(key):
+                            gate_errors.append(
+                                f"Manifest {key} mismatch for {path_k}: "
+                                f"expected {ref_f.get(key)!r}, got {cur_f.get(key)!r}"
+                            )
 
     if write_manifest and not gate_errors:
         manifest_path.parent.mkdir(parents=True, exist_ok=True)
@@ -863,6 +1495,7 @@ def verify_queries(repo_root: Path, queries_path: Path) -> bool:
     valid_models = {"count", "grep", "extract", "replace", "files"}
     rg_bin = shutil.which("rg")
     expected_miss_ids = {"lit_zero_miss", "adv_late_nul_binary_skip"}
+    env = clean_env()
 
     for idx, q in enumerate(queries):
         for req in ("id", "category", "name", "description", "model", "target", "args", "threads", "sort_output"):
@@ -876,13 +1509,25 @@ def verify_queries(repo_root: Path, queries_path: Path) -> bool:
             errors.append(f"Query {qid}: invalid model {q.get('model')!r}")
         if "benchmark" in q and not isinstance(q["benchmark"], bool):
             errors.append(f"Query {qid}: 'benchmark' must be boolean")
-        target_p = repo_root / q.get("target", "")
+
+        target = q.get("target")
+        if not isinstance(target, str) or not target.strip():
+            errors.append(f"Query {qid}: 'target' must be a non-empty relative path string")
+            continue
+        target_p = repo_root / target
         if not target_p.exists():
-            errors.append(f"Query {qid}: target does not exist: {q.get('target')}")
+            errors.append(f"Query {qid}: target does not exist: {target}")
             continue
         if rg_bin:
-            cmd = [rg_bin, *q["args"], q["target"]]
-            proc = subprocess.run(cmd, cwd=str(repo_root), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            cmd = [rg_bin, *q["args"], target]
+            proc = subprocess.run(
+                cmd,
+                cwd=str(repo_root),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
             if proc.returncode not in (0, 1):
                 errors.append(f"Query {qid}: rg returned error exit code {proc.returncode}: {proc.stderr.decode('utf-8', 'replace').strip()[:160]}")
             elif qid in expected_miss_ids or q.get("expect_no_match", False):
@@ -939,11 +1584,11 @@ def verify_repro(corpus_root: Path, tiers: List[str]) -> bool:
 
 
 def fixtures_gen_seed(tier: str) -> int:
-    return 0x5745_4247_4649_5830 if tier == "fixtures" else lexicon.DEFAULT_SEED
+    return fixtures_gen.FIXTURE_SEED if tier == "fixtures" else lexicon.DEFAULT_SEED
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Statistical quality auditor and manifest verifier")
+    parser = argparse.ArgumentParser(description="Statistical quality auditor and Schema 1.2 manifest verifier")
     parser.add_argument(
         "--tier",
         choices=["fixtures", "smoke", "standard", "large", "all"],
@@ -951,7 +1596,8 @@ def main() -> int:
         help="Corpus tier to verify ('all' verifies fixtures and standard)",
     )
     parser.add_argument("--write-manifest", action="store_true", help="Write corpus/manifests/<tier>.manifest.json")
-    parser.add_argument("--check-manifest", action="store_true", help="Verify SHA-256 and sizes against saved manifest")
+    parser.add_argument("--check-manifest", action="store_true", help="Verify Schema 1.2 hashes, sizes, line counts, and decompressed invariants against saved manifest")
+    parser.add_argument("--strict-compressed-hash", action="store_true", help="Also fail on compressed-stream SHA-256/size drift on generated tiers (host-compressor dependent)")
     parser.add_argument("--check-queries", action="store_true", help="Validate suites/queries/standard_queries.json schema and hits")
     parser.add_argument("--check-repro", action="store_true", help="Regenerate tier(s) in temp dir and assert bit-for-bit SHA-256 identity")
     parser.add_argument("--queries-file", type=Path, default=None, help="Override queries JSON path for --check-queries")
@@ -964,7 +1610,13 @@ def main() -> int:
     tiers = ["fixtures", "standard"] if args.tier == "all" else [args.tier]
     all_ok = True
     for t in tiers:
-        ok, _ = verify_tier(corpus_root, t, args.write_manifest, args.check_manifest)
+        ok, _ = verify_tier(
+            corpus_root,
+            t,
+            args.write_manifest,
+            args.check_manifest,
+            strict_compressed_hash=args.strict_compressed_hash,
+        )
         all_ok = all_ok and ok
 
     if args.check_queries:

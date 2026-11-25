@@ -6,7 +6,38 @@
         "SearchWindow": 2,
         "Traceback (most recent call last):": 2
       },
-      "line_count": 49
+      "line_count": 49,
+      "regex_matches": {
+        "(?s)Traceback.+IllegalStateException": {
+          "line_numbers": [
+            29
+          ],
+          "matched_lines": 1,
+          "matches": 1
+        },
+        "(?s)struct\\s+\\w+\\s*\\{.*?\\}": {
+          "line_numbers": [
+            2,
+            23
+          ],
+          "matched_lines": 2,
+          "matches": 2
+        },
+        "Traceback.+IllegalStateException": {
+          "line_numbers": [],
+          "matched_lines": 0,
+          "matches": 0
+        },
+        "[A-Za-z_][A-Za-z0-9_ ]*\\{\\n[^\\}]*\\}": {
+          "line_numbers": [
+            2,
+            10,
+            23
+          ],
+          "matched_lines": 3,
+          "matches": 3
+        }
+      }
     },
     "prefilter_fp_trap.txt": {
       "counts": {
@@ -19,13 +50,121 @@
       "counts": {
         "REDOS_EXT_SENTINEL": 1
       },
-      "line_count": 10
+      "line_count": 10,
+      "regex_matches": {
+        "([a-zA-Z]+)*$": {
+          "line_numbers": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10
+          ],
+          "matched_lines": 10,
+          "matches": 12
+        },
+        "(a+)+b": {
+          "line_numbers": [
+            5,
+            6
+          ],
+          "matched_lines": 2,
+          "matches": 21
+        },
+        "(a|aa)+b": {
+          "line_numbers": [
+            5,
+            6
+          ],
+          "matched_lines": 2,
+          "matches": 21
+        },
+        "\\s+\\s+\\s+!$": {
+          "line_numbers": [],
+          "matched_lines": 0,
+          "matches": 0
+        },
+        "a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?aaaaaaaaaaaaaaaaaaaa": {
+          "line_numbers": [
+            2,
+            3,
+            4,
+            5
+          ],
+          "matched_lines": 4,
+          "matches": 55
+        }
+      }
     },
     "redos_traps.txt": {
       "counts": {
         "REDOS_SENTINEL_MATCH": 1
       },
-      "line_count": 15
+      "line_count": 15,
+      "regex_matches": {
+        "([a-zA-Z]+)*$": {
+          "line_numbers": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15
+          ],
+          "matched_lines": 15,
+          "matches": 18
+        },
+        "(a+)+b": {
+          "line_numbers": [
+            9,
+            10
+          ],
+          "matched_lines": 2,
+          "matches": 2
+        },
+        "(a|aa)+b": {
+          "line_numbers": [
+            9,
+            10
+          ],
+          "matched_lines": 2,
+          "matches": 2
+        },
+        "\\s+\\s+\\s+!$": {
+          "line_numbers": [],
+          "matched_lines": 0,
+          "matches": 0
+        },
+        "a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?aaaaaaaaaaaaaaaaaaaa": {
+          "line_numbers": [
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10
+          ],
+          "matched_lines": 9,
+          "matches": 124
+        }
+      }
     }
   },
   "boundaries": {
@@ -123,12 +262,35 @@
     }
   },
   "compressed": {
+    "archive.tar": {
+      "counts": {
+        "ARCHIVE_NEEDLE_HIT": 3,
+        "COMPRESS_NEEDLE_ALPHA": 0
+      },
+      "entries": 3,
+      "regex_matches": {
+        "[A-Za-z]{5,}": {
+          "matched_lines": 103,
+          "matches": 566
+        }
+      }
+    },
     "archive_entries": 3,
     "archive_long_path_len": 131,
     "archive_needle_count": 3,
     "archive_pax.tar": {
       "archive_needle_count": 3,
-      "entries": 3
+      "counts": {
+        "ARCHIVE_NEEDLE_HIT": 3,
+        "COMPRESS_NEEDLE_ALPHA": 0
+      },
+      "entries": 3,
+      "regex_matches": {
+        "[A-Za-z]{5,}": {
+          "matched_lines": 103,
+          "matches": 566
+        }
+      }
     },
     "nested_depth3.zip": {
       "counts": {
@@ -146,6 +308,12 @@
         "Sherlock Holmes": 6
       },
       "line_count": 210,
+      "regex_matches": {
+        "[A-Za-z]{5,}": {
+          "matched_lines": 209,
+          "matches": 1134
+        }
+      },
       "size_bytes": 14865
     },
     "sample.txt.br": {
@@ -250,7 +418,24 @@
         "utf16le_bom.txt",
         "utf16be_bom.txt"
       ],
-      "line_count": 9
+      "line_count": 9,
+      "script_counts": {
+        "\\p{Han}+": {
+          "codepoints": 154,
+          "line_numbers": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            9
+          ],
+          "matched_lines": 8,
+          "matches": 12
+        }
+      }
     },
     "utf8_chunk_boundary.txt": {
       "counts": {
@@ -278,7 +463,37 @@
         "中文检索测试": 3,
         "🔍": 2
       },
-      "line_count": 18
+      "line_count": 18,
+      "script_counts": {
+        "\\p{Cyrillic}+": {
+          "codepoints": 75,
+          "line_numbers": [
+            8
+          ],
+          "matched_lines": 1,
+          "matches": 12
+        },
+        "\\p{Greek}+": {
+          "codepoints": 73,
+          "line_numbers": [
+            9
+          ],
+          "matched_lines": 1,
+          "matches": 12
+        },
+        "\\p{Han}+": {
+          "codepoints": 90,
+          "line_numbers": [
+            4,
+            5,
+            6,
+            15,
+            17
+          ],
+          "matched_lines": 5,
+          "matches": 12
+        }
+      }
     },
     "windows1251.txt": {
       "counts": {
@@ -297,8 +512,12 @@
       "line_count": 6
     }
   },
-  "generator_version": "1.1.0",
+  "ext_seed": 6288505328566293553,
+  "generator_version": "1.2.0",
   "security": {
+    "corrupt_truncated.br": {
+      "size_bytes": 3082
+    },
     "corrupt_truncated.bz2": {
       "size_bytes": 2875
     },
@@ -317,8 +536,17 @@
     "corrupt_truncated.zip": {
       "size_bytes": 2410
     },
+    "corrupt_truncated.zlib": {
+      "size_bytes": 3121
+    },
     "corrupt_truncated.zst": {
       "size_bytes": 3215
+    },
+    "encrypted_entry.zip": {
+      "compress_type": 99,
+      "entries": 1,
+      "flag_bits": 1,
+      "size_bytes": 172
     },
     "many_entries.tar": {
       "counts": {

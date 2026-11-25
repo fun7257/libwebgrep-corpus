@@ -81,15 +81,14 @@ def _gen_prose_en(out_path: Path, target_bytes: int, seed: int, vocab: List[str]
     rng = random.Random(seed)
     getbits = rng.getrandbits
     randrange = rng.randrange
-    gauss = rng.gauss
     p_nouns = lexicon.PROPER_NOUNS
     n_pn = len(p_nouns)
     accents = lexicon.UNICODE_ACCENT_WORDS
     n_acc = len(accents)
     n_vocab = len(vocab)
-    # Precompute lognormal line-length table (4096 samples) for O(1) lookup
-    import math
-    len_table = [max(14, min(230, int(math.exp(gauss(4.12, 0.44))))) for _ in range(4096)]
+    # Precompute pure-integer lognormal line-length table (4096 samples) for O(1) lookup.
+    # Zero floating-point / libm calls -> 100% bit-identical across OSes & Python builds.
+    len_table = [lexicon.lognormal_prose_len_pure(rng, 14, 230) for _ in range(4096)]
     punct_end = (".", ".", ".", ".", ".", "?", "!", ";", " —", ".”")
     punct_mid = (",", ",", ",", ";", " —", ":")
 
@@ -513,8 +512,8 @@ def _gen_code_tree(tree_dir: Path, target_bytes: int, n_files: int, seed: int, v
             rel = f"{sub}/{mod_name}{ext}"
         used_paths.add(rel)
 
-        # Log-normal file size variance around per_file_avg
-        file_target = max(900, int(per_file_avg * (0.45 + 1.15 * rng.random())))
+        # Pure-integer file size variance around per_file_avg (0.45x .. 1.60x)
+        file_target = max(900, (per_file_avg * (450 + rng.randrange(1150))) // 1000)
         content = _gen_code_file_content(rng, ext, mod_name, file_target, vocab)
         p = tree_dir / rel
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -569,7 +568,8 @@ def _gen_logs_ndjson(out_path: Path, target_bytes: int, seed: int, pool: List[st
         ip = lexicon.make_ipv6(rng) if (idx & 7) == 0 else lexicon.make_ipv4(rng)
         req_id = lexicon.make_uuid4(rng)
         trace_id = f"{getbits(64):016x}"
-        lat_ms = round(0.4 + (rr(1, 5000) / 10.0), 2)
+        lat_tenths = 4 + rr(1, 5000)
+        lat_ms = f"{lat_tenths // 10}.{lat_tenths % 10}"
         msg = " ".join(pool[getbits(16)] for _ in range(rr(6, 15)))
         if (idx % 37) == 0:
             msg = f"{triage_codes[(idx // 37) % n_tc]}: {msg}"

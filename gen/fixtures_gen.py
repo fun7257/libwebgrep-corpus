@@ -11,6 +11,7 @@ import io
 import json
 import os
 import random
+import re
 import shutil
 import struct
 import subprocess
@@ -19,7 +20,7 @@ import tarfile
 import zipfile
 import zlib
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Callable, Dict, List, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import lexicon  # noqa: E402
@@ -38,6 +39,181 @@ def _run_cli(cmd: List[str], inp: bytes) -> bytes:
 def _write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(data)
+
+
+def _is_han(cp: int) -> bool:
+    return (
+        0x3400 <= cp <= 0x4DBF
+        or 0x4E00 <= cp <= 0x9FFF
+        or 0xF900 <= cp <= 0xFAFF
+        or 0x20000 <= cp <= 0x2A6DF
+        or 0x2A700 <= cp <= 0x2CEAF
+        or 0x2CEB0 <= cp <= 0x2EBEF
+        or 0x30000 <= cp <= 0x323AF
+        or cp in (0x3005, 0x3007, 0x303B)
+    )
+
+
+def _is_greek(cp: int) -> bool:
+    return (0x0370 <= cp <= 0x03FF and cp not in (0x0374, 0x037E, 0x0385, 0x0387)) or (0x1F00 <= cp <= 0x1FFF)
+
+
+def _is_cyrillic(cp: int) -> bool:
+    return (0x0400 <= cp <= 0x04FF) or (0x0500 <= cp <= 0x052F) or (0x2DE0 <= cp <= 0x2DFF) or (0xA640 <= cp <= 0xA69F)
+
+
+def _compute_script_counts(text: str, pred: Callable[[int], bool]) -> Dict:
+    """Compute exact non-overlapping \\p{Script}+ run counts, line numbers, and codepoint counts."""
+    matches = 0
+    line_numbers: List[int] = []
+    codepoints = 0
+    for idx, line in enumerate(text.splitlines(), 1):
+        in_run = False
+        line_hits = 0
+        for ch in line:
+            if pred(ord(ch)):
+                codepoints += 1
+                if not in_run:
+                    in_run = True
+                    line_hits += 1
+            else:
+                in_run = False
+        if line_hits:
+            matches += line_hits
+            line_numbers.append(idx)
+    return {
+        "matches": matches,
+        "matched_lines": len(line_numbers),
+        "line_numbers": line_numbers,
+        "codepoints": codepoints,
+    }
+
+
+# Mathematically equivalent linear-time regexes for ReDoS patterns so Python computes
+# exact leftmost-first non-overlapping ground-truth counts in O(n) without backtracking.
+REDOS_LINEAR_EQUIV: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("(a+)+b", re.compile(r"a+b")),
+    ("(a|aa)+b", re.compile(r"a+b")),
+    ("a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?aaaaaaaaaaaaaaaaaaaa", re.compile(r"a{20,40}")),
+    ("([a-zA-Z]+)*$", re.compile(r"[a-zA-Z]*$")),
+    (r"\s+\s+\s+!$", re.compile(r"\s{3,}!$")),
+)
+
+
+def _compute_redos_ground_truth(lines: List[str]) -> Dict[str, Dict]:
+    out: Dict[str, Dict] = {}
+    for orig_pat, linear_re in REDOS_LINEAR_EQUIV:
+        total_matches = 0
+        line_numbers: List[int] = []
+        for idx, line in enumerate(lines, 1):
+            hits = list(linear_re.finditer(line))
+            if hits:
+                total_matches += len(hits)
+                line_numbers.append(idx)
+        out[orig_pat] = {
+            "matches": total_matches,
+            "matched_lines": len(line_numbers),
+            "line_numbers": line_numbers,
+        }
+    return out
+
+
+def _compute_multiline_ground_truth(text: str) -> Dict[str, Dict]:
+    patterns = (
+        r"[A-Za-z_][A-Za-z0-9_ ]*\{\n[^\}]*\}",
+        r"(?s)struct\s+\w+\s*\{.*?\}",
+        r"Traceback.+IllegalStateException",
+        r"(?s)Traceback.+IllegalStateException",
+    )
+    out: Dict[str, Dict] = {}
+    for pat in patterns:
+        ms = list(re.finditer(pat, text))
+        start_lines = [text.count("\n", 0, m.start()) + 1 for m in ms]
+        out[pat] = {
+            "matches": len(ms),
+            "matched_lines": len(start_lines),
+            "line_numbers": start_lines,
+        }
+    return out
+
+
+def _compute_line_regex_counts(text: str, pattern: str) -> Dict[str, int]:
+    rx = re.compile(pattern)
+    matches = 0
+    matched_lines = 0
+    for line in text.splitlines():
+        n = len(rx.findall(line))
+        if n:
+            matches += n
+            matched_lines += 1
+    return {"matches": matches, "matched_lines": matched_lines}
+
+
+def _build_encrypted_entry_zip() -> bytes:
+    """Build a deterministic, structurally valid ZIP with encrypted flag (0x0001) & method 99 (WinZip AES)."""
+    name = b"secret_encrypted.txt"
+    payload = b"\x01\x02\x03\x04ENCRYPTED_PAYLOAD_PLACEHOLDER\n"
+    flags = 0x0001  # general purpose bit 0 = encrypted
+    method = 99     # WinZip AES (unsupported compression method)
+    dos_time = 0
+    dos_date = ((2025 - 1980) << 9) | (1 << 5) | 1  # 2025-01-01
+    crc32 = 0
+    comp_sz = len(payload)
+    uncomp_sz = len(payload)
+
+    lfh = (
+        struct.pack(
+            "<IHHHHHIIIHH",
+            0x04034B50,  # Local file header signature
+            51,          # version needed to extract (5.1)
+            flags,
+            method,
+            dos_time,
+            dos_date,
+            crc32,
+            comp_sz,
+            uncomp_sz,
+            len(name),
+            0,           # extra length
+        )
+        + name
+    )
+    cd_offset = len(lfh) + len(payload)
+    cdh = (
+        struct.pack(
+            "<IHHHHHHIIIHHHHHII",
+            0x02014B50,       # Central directory file header signature
+            (3 << 8) | 51,    # version made by (UNIX, 5.1)
+            51,               # version needed
+            flags,
+            method,
+            dos_time,
+            dos_date,
+            crc32,
+            comp_sz,
+            uncomp_sz,
+            len(name),
+            0,                # extra length
+            0,                # comment length
+            0,                # disk number start
+            0,                # internal attrs
+            0o100644 << 16,   # external attrs (regular file 0644)
+            0,                # relative offset of local header
+        )
+        + name
+    )
+    eocd = struct.pack(
+        "<IHHHHIIH",
+        0x06054B50,  # End of central directory signature
+        0,           # number of this disk
+        0,           # disk with start of CD
+        1,           # entries on this disk
+        1,           # total entries
+        len(cdh),    # size of central directory
+        cd_offset,   # offset of central directory
+        0,           # comment length
+    )
+    return lfh + payload + cdh + eocd
 
 
 def _make_realistic_prose_lines(rng: random.Random, vocab_pool: List[str], n_lines: int, seed_tag: str = "") -> List[str]:
@@ -162,6 +338,11 @@ def _build_encodings(root: Path, expected: Dict) -> None:
                 "foo_bar": utf8_text.count("foo_bar"),
                 "🔍": utf8_text.count("🔍"),
             },
+            "script_counts": {
+                r"\p{Han}+": _compute_script_counts(utf8_text, _is_han),
+                r"\p{Greek}+": _compute_script_counts(utf8_text, _is_greek),
+                r"\p{Cyrillic}+": _compute_script_counts(utf8_text, _is_cyrillic),
+            },
         },
         "transcoded_triplet": {
             "files": ["gbk_sample.txt", "utf16le_bom.txt", "utf16be_bom.txt"],
@@ -171,6 +352,9 @@ def _build_encodings(root: Path, expected: Dict) -> None:
                 "检索引擎": canonical_text.count("检索引擎"),
                 "req-100": canonical_text.count("req-100"),
                 "高速検索": canonical_text.count("高速検索"),
+            },
+            "script_counts": {
+                r"\p{Han}+": _compute_script_counts(canonical_text, _is_han),
             },
         },
         "latin1_sample.txt": {
@@ -411,6 +595,7 @@ RuntimeError: truncated multibyte sequence at chunk boundary
         "redos_traps.txt": {
             "line_count": len(redos_lines),
             "counts": {"REDOS_SENTINEL_MATCH": 1},
+            "regex_matches": _compute_redos_ground_truth(redos_lines),
         },
         "prefilter_fp_trap.txt": {
             "line_count": len(fp_lines),
@@ -426,6 +611,7 @@ RuntimeError: truncated multibyte sequence at chunk boundary
                 "IllegalStateException": 1,
                 "SearchWindow": 2,
             },
+            "regex_matches": _compute_multiline_ground_truth(ml_text),
         },
     }
 
@@ -579,6 +765,20 @@ def _build_compressed_and_security(root: Path, rng: random.Random, vocab_pool: L
     cut_zst[-5] ^= 0xFF
     _write_bytes(sec_dir / "corrupt_truncated.zst", bytes(cut_zst))
 
+    archive_entry_texts = [
+        entry_a.decode("utf-8"),
+        entry_b.decode("utf-8"),
+        entry_long.decode("utf-8"),
+    ]
+    archive_word_matches = sum(
+        _compute_line_regex_counts(t, r"[A-Za-z]{5,}")["matches"] for t in archive_entry_texts
+    )
+    archive_word_lines = sum(
+        _compute_line_regex_counts(t, r"[A-Za-z]{5,}")["matched_lines"] for t in archive_entry_texts
+    )
+    archive_needle_hits = sum(t.count("ARCHIVE_NEEDLE_HIT") for t in archive_entry_texts)
+    archive_alpha_hits = sum(t.count("COMPRESS_NEEDLE_ALPHA") for t in archive_entry_texts)
+
     expected["compressed"] = {
         "sample.txt": {
             "size_bytes": len(sample_bytes),
@@ -588,14 +788,30 @@ def _build_compressed_and_security(root: Path, rng: random.Random, vocab_pool: L
                 "Sherlock Holmes": sample_text.count("Sherlock Holmes"),
                 "ERROR [http]": sample_text.count("ERROR [http]"),
             },
+            "regex_matches": {
+                r"[A-Za-z]{5,}": _compute_line_regex_counts(sample_text, r"[A-Za-z]{5,}"),
+            },
         },
         "sample_multimember.txt.gz": {
             "members": 3,
             "decompressed_bytes": len(sample_bytes),
         },
+        "archive.tar": {
+            "entries": 3,
+            "counts": {
+                "ARCHIVE_NEEDLE_HIT": archive_needle_hits,
+                "COMPRESS_NEEDLE_ALPHA": archive_alpha_hits,
+            },
+            "regex_matches": {
+                r"[A-Za-z]{5,}": {
+                    "matches": archive_word_matches,
+                    "matched_lines": archive_word_lines,
+                },
+            },
+        },
         "archive_entries": 3,
         "archive_long_path_len": len(long_path),
-        "archive_needle_count": 3,
+        "archive_needle_count": archive_needle_hits,
         "nested_zip_inner_tar_gz": "inner/bundle.tar.gz",
     }
     expected["security"] = {
@@ -1097,6 +1313,7 @@ def _build_extended_fixtures(root: Path, rng_ext: random.Random, vocab_pool: Lis
     expected["adversarial"]["redos_extended.txt"] = {
         "line_count": len(redos_ext_lines),
         "counts": {"REDOS_EXT_SENTINEL": 1},
+        "regex_matches": _compute_redos_ground_truth(redos_ext_lines),
     }
 
     # ------------------------------------------------------------------
@@ -1149,6 +1366,22 @@ def _build_extended_fixtures(root: Path, rng_ext: random.Random, vocab_pool: Lis
         _add_zip_bytes(zf, "level1.zip", lvl1_zip_buf.getvalue(), zipfile.ZIP_STORED)
     _write_bytes(cmp_dir / "nested_depth3.zip", lvl0_zip_buf.getvalue())
 
+    pax_word_matches = 0
+    pax_word_lines = 0
+    pax_needle_hits = 0
+    pax_alpha_hits = 0
+    with tarfile.open(fileobj=io.BytesIO(pax_buf.getvalue()), mode="r") as ptf:
+        for member in ptf.getmembers():
+            if member.isfile():
+                extracted = ptf.extractfile(member)
+                assert extracted is not None
+                txt = extracted.read().decode("utf-8")
+                rc = _compute_line_regex_counts(txt, r"[A-Za-z]{5,}")
+                pax_word_matches += rc["matches"]
+                pax_word_lines += rc["matched_lines"]
+                pax_needle_hits += txt.count("ARCHIVE_NEEDLE_HIT")
+                pax_alpha_hits += txt.count("COMPRESS_NEEDLE_ALPHA")
+
     expected["compressed"].update({
         "sample.txt.zlib": {"size_bytes": len(zlib_bytes), "decompressed_bytes": len(sample_bytes)},
         "sample.txt.deflate": {"size_bytes": len(deflate_bytes), "decompressed_bytes": len(sample_bytes)},
@@ -1158,7 +1391,20 @@ def _build_extended_fixtures(root: Path, rng_ext: random.Random, vocab_pool: Lis
             "frames": 4,
             "decompressed_bytes": len(sample_bytes),
         },
-        "archive_pax.tar": {"entries": 3, "archive_needle_count": 3},
+        "archive_pax.tar": {
+            "entries": 3,
+            "archive_needle_count": pax_needle_hits,
+            "counts": {
+                "ARCHIVE_NEEDLE_HIT": pax_needle_hits,
+                "COMPRESS_NEEDLE_ALPHA": pax_alpha_hits,
+            },
+            "regex_matches": {
+                r"[A-Za-z]{5,}": {
+                    "matches": pax_word_matches,
+                    "matched_lines": pax_word_lines,
+                },
+            },
+        },
         "nested_depth3.zip": {
             "depth": 3,
             "counts": {"DEPTH1_NEEDLE": 1, "DEPTH2_NEEDLE": 1, "DEPTH3_NEEDLE": 1},
@@ -1196,16 +1442,22 @@ def _build_extended_fixtures(root: Path, rng_ext: random.Random, vocab_pool: Lis
         tf.addfile(hl)
     _write_bytes(sec_dir / "zip_slip_hardlink.tar", hl_buf.getvalue())
 
-    # Corrupt/truncated codecs & archives
+    # Corrupt/truncated codecs & archives (v1.1 + additive v1.2 .br and .zlib)
     for src_name, dst_name in [
         ("sample.txt.xz", "corrupt_truncated.xz"),
         ("sample.txt.bz2", "corrupt_truncated.bz2"),
         ("sample.txt.lz4", "corrupt_truncated.lz4"),
+        ("sample.txt.br", "corrupt_truncated.br"),
+        ("sample.txt.zlib", "corrupt_truncated.zlib"),
     ]:
         src_b = (cmp_dir / src_name).read_bytes()
         cut = bytearray(src_b[: max(64, int(len(src_b) * 0.45))])
         cut[-5] ^= 0xFF
         _write_bytes(sec_dir / dst_name, bytes(cut))
+
+    # Additive v1.2 encrypted ZIP entry (flags=0x0001 + WinZip AES method 99 -> UnsupportedFormat)
+    enc_zip = _build_encrypted_entry_zip()
+    _write_bytes(sec_dir / "encrypted_entry.zip", enc_zip)
 
     # Corrupt truncated tar (invalid header checksum + truncated mid-entry) and zip (missing EOCD)
     cut_tar = bytearray(tar_bytes[:700])
@@ -1240,8 +1492,16 @@ def _build_extended_fixtures(root: Path, rng_ext: random.Random, vocab_pool: Lis
         "corrupt_truncated.xz": {"size_bytes": (sec_dir / "corrupt_truncated.xz").stat().st_size},
         "corrupt_truncated.bz2": {"size_bytes": (sec_dir / "corrupt_truncated.bz2").stat().st_size},
         "corrupt_truncated.lz4": {"size_bytes": (sec_dir / "corrupt_truncated.lz4").stat().st_size},
+        "corrupt_truncated.br": {"size_bytes": (sec_dir / "corrupt_truncated.br").stat().st_size},
+        "corrupt_truncated.zlib": {"size_bytes": (sec_dir / "corrupt_truncated.zlib").stat().st_size},
         "corrupt_truncated.tar": {"size_bytes": len(cut_tar)},
         "corrupt_truncated.zip": {"size_bytes": len(cut_zip)},
+        "encrypted_entry.zip": {
+            "size_bytes": len(enc_zip),
+            "entries": 1,
+            "flag_bits": 1,
+            "compress_type": 99,
+        },
         "many_entries.tar": {"entry_count": n_many, "counts": {"MANY_ENTRY_NEEDLE": n_many}},
     })
 
@@ -1326,6 +1586,7 @@ def generate_fixtures(corpus_root: Path) -> Dict:
     expected: Dict = {
         "generator_version": lexicon.GENERATOR_VERSION,
         "seed": FIXTURE_SEED,
+        "ext_seed": FIXTURE_EXT_SEED,
     }
 
     _build_encodings(fixtures_root, expected)

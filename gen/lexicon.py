@@ -11,7 +11,7 @@ import math
 import random
 from typing import List, Sequence, Tuple
 
-GENERATOR_VERSION = "1.1.0"
+GENERATOR_VERSION = "1.2.0"
 DEFAULT_SEED = 0x5745_4247_5245_5001  # "WEBGREP\x01"
 
 # ---------------------------------------------------------------------------
@@ -1124,7 +1124,55 @@ def make_uuid4(rng: random.Random) -> str:
     return f"{a:08x}-{b:04x}-{c:04x}-{d:04x}-{e:012x}"
 
 
+# Precomputed pure-integer fixed-point lookup table (scaled by 16) for
+# round(16 * exp(4.12 + 0.44 * z)) clamped to [14*16, 230*16] over
+# z in [-4.0, +4.0] in steps of 0.125 (65 entries).
+# Used with 12-term integer Irwin-Hall sampling so corpus generation uses
+# zero floating-point / libm transcendental calls at runtime.
+PROSE_LEN_EXP_LUT_X16: Tuple[int, ...] = (
+    224, 224, 224, 224, 224, 224, 236, 249, 263, 278, 294, 310, 328,
+    346, 366, 387, 409, 432, 456, 482, 509, 538, 568, 600, 634, 670,
+    708, 748, 790, 835, 882, 932, 985, 1041, 1099, 1162, 1227, 1297,
+    1370, 1447, 1529, 1616, 1707, 1804, 1906, 2013, 2127, 2248, 2375,
+    2509, 2651, 2801, 2959, 3126, 3303, 3490, 3680, 3680, 3680, 3680,
+    3680, 3680, 3680, 3680, 3680,
+)
+
+
+def lognormal_prose_len_pure(rng: random.Random, lo: int = 14, hi: int = 230) -> int:
+    """Pure-integer, libm-free lognormal sampler (Irwin-Hall order 12 + fixed-point LUT).
+
+    Produces bit-identical integers across all Python versions, OSes, and C math libraries.
+    """
+    # Sum of 12 uniform 8-bit integers in [0, 255]: mean = 1530, stddev ~= 256.0.
+    getbits = rng.getrandbits
+    s = (
+        getbits(8) + getbits(8) + getbits(8) + getbits(8)
+        + getbits(8) + getbits(8) + getbits(8) + getbits(8)
+        + getbits(8) + getbits(8) + getbits(8) + getbits(8)
+    )
+    # Shift so z = -4.0 maps to 0 and z = +4.0 maps to 2048 (step 32 per LUT bin = 0.125 sigma).
+    pos = s - 1530 + 1024
+    if pos <= 0:
+        val = PROSE_LEN_EXP_LUT_X16[0] >> 4
+    elif pos >= 2048:
+        val = PROSE_LEN_EXP_LUT_X16[64] >> 4
+    else:
+        idx = pos >> 5
+        frac = pos & 31
+        v0 = PROSE_LEN_EXP_LUT_X16[idx]
+        v1 = PROSE_LEN_EXP_LUT_X16[idx + 1]
+        interp_x16 = v0 + (((v1 - v0) * frac) >> 5)
+        val = (interp_x16 + 8) >> 4
+    if val < lo:
+        return lo
+    if val > hi:
+        return hi
+    return val
+
+
 def lognormal_int(rng: random.Random, mu: float, sigma: float, lo: int, hi: int) -> int:
+    """Frozen legacy v1.0/v1.1 helper retained solely for bit-exact Tier 0 fixture backward compatibility."""
     val = int(math.exp(rng.gauss(mu, sigma)))
     if val < lo:
         return lo

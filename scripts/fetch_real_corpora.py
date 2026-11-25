@@ -25,6 +25,18 @@ Usage examples:
 
   # Verify SHA-256 checksums of all downloaded/registered external files (offline)
   python3 scripts/fetch_real_corpora.py --verify
+
+  # Strict supply-chain mode: refuse unpinned direct artifacts (offline/CI gate)
+  python3 scripts/fetch_real_corpora.py --pin-status --require-pinned
+  python3 scripts/fetch_real_corpora.py --fetch unicode-ucd --accept-licenses --require-pinned
+
+Static SHA-256 Pinning Workflow:
+  Each direct-fetch `ArtifactSpec` supports an optional static `expected_sha256`
+  hex digest. When `expected_sha256` is populated, `--fetch` and `--verify` enforce
+  that exact digest rather than Trust-On-First-Use (TOFU). Passing `--require-pinned`
+  hard-fails any `--fetch`, `--verify`, or `--pin-status` invocation if any targeted
+  direct artifact lacks a static `expected_sha256` pin. Never fabricate unverified
+  hashes; obtain digests from an audited download or upstream release checksum file.
 """
 
 from __future__ import annotations
@@ -393,7 +405,13 @@ def cmd_instructions(selected: Optional[str]) -> int:
     return 0
 
 
-def cmd_fetch(names: List[str], accept_licenses: bool, timeout: int, force: bool) -> int:
+def cmd_fetch(
+    names: List[str],
+    accept_licenses: bool,
+    timeout: int,
+    force: bool,
+    require_pinned: bool = False,
+) -> int:
     if not accept_licenses:
         print(
             "ERROR: Downloading external corpora requires explicit --accept-licenses confirmation.\n"
@@ -418,6 +436,27 @@ def cmd_fetch(names: List[str], accept_licenses: bool, timeout: int, force: bool
                 )
                 continue
             targets.append(entry)
+
+    if require_pinned:
+        unpinned = [
+            f"{entry.name}:{spec.rel_path}"
+            for entry in targets
+            for spec in entry.artifacts
+            if not spec.expected_sha256
+        ]
+        if unpinned:
+            print(
+                "ERROR: --require-pinned refused fetch because the following direct artifact(s) "
+                "lack a static expected_sha256 pin in scripts/fetch_real_corpora.py:",
+                file=sys.stderr,
+            )
+            for item in unpinned:
+                print(f"  - {item}", file=sys.stderr)
+            print(
+                "Populate verified expected_sha256 digests in CATALOG before using --require-pinned.",
+                file=sys.stderr,
+            )
+            return 2
 
     manifest = load_manifest()
     entries_map = manifest["entries"]
@@ -485,7 +524,16 @@ def cmd_register(file_path: str, corpus_name: str) -> int:
     return 0
 
 
-def cmd_verify() -> int:
+def _direct_spec_by_rel_path() -> Dict[str, ArtifactSpec]:
+    out: Dict[str, ArtifactSpec] = {}
+    for entry in CATALOG.values():
+        if entry.mode == "direct":
+            for spec in entry.artifacts:
+                out[spec.rel_path] = spec
+    return out
+
+
+def cmd_verify(require_pinned: bool = False) -> int:
     if not MANIFEST_PATH.exists():
         print(
             "No external corpora fetched or registered yet "
@@ -499,6 +547,7 @@ def cmd_verify() -> int:
         print("External manifest has 0 entries (PASS).")
         return 0
 
+    direct_specs = _direct_spec_by_rel_path()
     failures = 0
     checked = 0
     for rel_path, meta in sorted(entries_map.items()):
@@ -512,10 +561,24 @@ def cmd_verify() -> int:
         actual_sha = sha256_file(dest)
         exp_sha = meta.get("sha256")
         exp_size = meta.get("size_bytes")
+        spec = direct_specs.get(rel_path)
         if actual_sha != exp_sha or actual_size != exp_size:
             print(
                 f"  [FAIL] mismatch: {rel_path} "
                 f"(size {actual_size} vs {exp_size}, sha256 {actual_sha} vs {exp_sha})",
+                file=sys.stderr,
+            )
+            failures += 1
+        elif spec is not None and spec.expected_sha256 and actual_sha != spec.expected_sha256:
+            print(
+                f"  [FAIL] static pin mismatch: {rel_path} "
+                f"(got {actual_sha}, pinned {spec.expected_sha256})",
+                file=sys.stderr,
+            )
+            failures += 1
+        elif require_pinned and spec is not None and not spec.expected_sha256:
+            print(
+                f"  [FAIL] unpinned direct artifact (--require-pinned): {rel_path}",
                 file=sys.stderr,
             )
             failures += 1
@@ -526,7 +589,7 @@ def cmd_verify() -> int:
     return 1 if failures else 0
 
 
-def cmd_pin_status() -> int:
+def cmd_pin_status(require_pinned: bool = False) -> int:
     print("SHA-256 Pin Coverage for Direct-Fetch Tier 3 Artifacts (Offline Inspection)\n")
     pinned = 0
     total = 0
@@ -542,6 +605,12 @@ def cmd_pin_status() -> int:
                 state = "UNPINNED (recorded on first verified --fetch)"
             print(f"  {entry.name:<20} {spec.rel_path:<52} {state}")
     print(f"\nSummary: {pinned}/{total} direct artifacts have static expected_sha256 pins.")
+    if require_pinned and pinned < total:
+        print(
+            f"ERROR: --require-pinned failed ({total - pinned} direct artifact(s) lack static SHA-256 pins).",
+            file=sys.stderr,
+        )
+        return 1
     return 0
 
 
@@ -551,6 +620,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     parser.add_argument("--list", action="store_true", help="List cataloged corpora and licenses (offline)")
     parser.add_argument("--pin-status", action="store_true", help="Report static SHA-256 pin coverage for direct artifacts (offline)")
+    parser.add_argument(
+        "--require-pinned",
+        action="store_true",
+        help="Require static expected_sha256 pins on direct artifacts (enforced by --fetch, --verify, --pin-status)",
+    )
     parser.add_argument(
         "--instructions",
         nargs="?",
@@ -585,7 +659,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.list:
         return cmd_list()
     if args.pin_status:
-        return cmd_pin_status()
+        return cmd_pin_status(require_pinned=args.require_pinned)
     if args.instructions is not None:
         sel = args.instructions if args.instructions else None
         if sel and sel not in CATALOG:
@@ -593,14 +667,20 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 2
         return cmd_instructions(sel)
     if args.verify:
-        return cmd_verify()
+        return cmd_verify(require_pinned=args.require_pinned)
     if args.register:
         if not args.corpus:
             print("ERROR: --register requires --corpus <name>.", file=sys.stderr)
             return 2
         return cmd_register(args.register, args.corpus)
     if args.fetch:
-        return cmd_fetch(args.fetch, args.accept_licenses, args.timeout, args.force)
+        return cmd_fetch(
+            args.fetch,
+            args.accept_licenses,
+            args.timeout,
+            args.force,
+            require_pinned=args.require_pinned,
+        )
 
     parser.print_help()
     return 0
