@@ -883,6 +883,20 @@
       "mode_notes": "Named capture groups + UTF-8 BOM handling parity."
     },
     {
+      "id": "er_named_capture_replace_bare",
+      "category": "extract_replace",
+      "name": "Bare named capture replacement (-o -r '$kind:$val')",
+      "description": "Expands named capture groups using bare $name syntax with -o on UTF-8 BOM fixture (v0.10.2 regression).",
+      "model": "replace",
+      "target": "corpus/fixtures/encodings/utf8_bom.txt",
+      "args": ["-o", "-r", "$kind:$val", "--no-config", "--no-unicode", "-j", "1", "--no-mmap", "(?P<kind>EngineStatus|AuditRecord)=(?P<val>[A-Z]+)"],
+      "threads": 1,
+      "sort_output": false,
+      "quick": false,
+      "benchmark": false,
+      "mode_notes": "Bare $name named-capture expansion parity alongside braced ${name}."
+    },
+    {
       "id": "er_max_count_5",
       "category": "extract_replace",
       "name": "Max-count early stop (-m 5 -n)",
@@ -1175,6 +1189,62 @@
       "quick": false,
       "benchmark": false,
       "mode_notes": "Verifies --binary flag parsing and pre-NUL matching parity."
+    },
+    {
+      "id": "comp_gzip_multimember_fixture",
+      "category": "compressed",
+      "name": "Multi-member Gzip fixture (-z .gz)",
+      "description": "Decompressing literal search across all 3 RFC 1952 gzip members in sample_multimember.txt.gz (v0.10.2 regression).",
+      "model": "count",
+      "target": "corpus/fixtures/compressed/sample_multimember.txt.gz",
+      "args": ["-c", "--no-config", "-z", "-F", "-j", "1", "COMPRESS_NEEDLE_ALPHA"],
+      "threads": 1,
+      "sort_output": false,
+      "quick": false,
+      "benchmark": false,
+      "mode_notes": "Verifies multi-member gzip concatenation (5 hits across 3 members)."
+    },
+    {
+      "id": "comp_gzip_multimember_standard",
+      "category": "compressed",
+      "name": "Multi-member Gzip standard (-z .gz)",
+      "description": "Decompressing literal search across all 3 RFC 1952 gzip members in prose_en_sub_multimember.txt.gz (v0.10.2 regression).",
+      "model": "count",
+      "target": "corpus/generated/standard/compressed_standard/prose_en_sub_multimember.txt.gz",
+      "args": ["-c", "--no-config", "-z", "-F", "-j", "1", "Sherlock"],
+      "threads": 1,
+      "sort_output": false,
+      "quick": false,
+      "benchmark": false,
+      "mode_notes": "Verifies multi-member gzip concatenation on standard corpus (626 hits across 3 members)."
+    },
+    {
+      "id": "tw_walk_tree_extended_binary_l_nommap",
+      "category": "tree_walk",
+      "name": "Binary-quit -l without glob exclusion (--no-mmap)",
+      "description": "Verifies -l binary-quit suppresses visible_binary.bin in walk_tree_extended/ without -g !*.bin under --no-mmap (v0.10.2 regression).",
+      "model": "files",
+      "target": "corpus/fixtures/walk_tree_extended",
+      "args": ["-l", "--no-config", "--sort", "path", "-F", "-j", "1", "--no-mmap", "WALK_EXT_NEEDLE"],
+      "threads": 1,
+      "sort_output": false,
+      "quick": false,
+      "benchmark": false,
+      "mode_notes": "Verifies -l binary-quit parity vs rg without -g !*.bin (7 text files, omits visible_binary.bin)."
+    },
+    {
+      "id": "tw_walk_tree_extended_binary_l_mmap",
+      "category": "tree_walk",
+      "name": "Binary-quit -l without glob exclusion (--mmap)",
+      "description": "Verifies -l binary-quit suppresses visible_binary.bin in walk_tree_extended/ without -g !*.bin under --mmap (v0.10.2 regression).",
+      "model": "files",
+      "target": "corpus/fixtures/walk_tree_extended",
+      "args": ["-l", "--no-config", "--sort", "path", "-F", "-j", "1", "--mmap", "WALK_EXT_NEEDLE"],
+      "threads": 1,
+      "sort_output": false,
+      "quick": false,
+      "benchmark": false,
+      "mode_notes": "Verifies --mmap -l binary-quit parity vs rg without -g !*.bin (7 text files, omits visible_binary.bin)."
     }
   ]
 }
