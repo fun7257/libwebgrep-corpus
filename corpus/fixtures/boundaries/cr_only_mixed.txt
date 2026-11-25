@@ -1,0 +1,3 @@
+CR_MARKER line 1 lone CRCR_MARKER line 2 CRLF
+plain line 3 LF
+CR_MARKER line 4 lone CRCR_MARKER line 5 trailing LF

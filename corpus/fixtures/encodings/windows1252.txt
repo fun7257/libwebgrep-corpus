@@ -1,0 +1,6 @@
+WIN1252_NEEDLE Price: €42.50 at the “Grand Café” — trademark™ verified.
+Smart quotes ‘single’ and “double” plus ellipsis… sit in CP1252 0x80–0x9F.
+WIN1252_NEEDLE Le café coûte €12,90 — résumé naïve très précis.
+Em-dash—en-dash–dagger† and permille‰ require Windows-1252 mapping.
+Another café order for €7.25 confirmed by the naïve clerk.
+WIN1252_NEEDLE End of CP1252 fixture (€, ™, —).

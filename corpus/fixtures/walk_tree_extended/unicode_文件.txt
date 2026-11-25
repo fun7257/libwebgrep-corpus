@@ -1,0 +1,1 @@
+Unicode filename fixture: WALK_EXT_NEEDLE

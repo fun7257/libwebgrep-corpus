@@ -526,11 +526,31 @@ def cmd_verify() -> int:
     return 1 if failures else 0
 
 
+def cmd_pin_status() -> int:
+    print("SHA-256 Pin Coverage for Direct-Fetch Tier 3 Artifacts (Offline Inspection)\n")
+    pinned = 0
+    total = 0
+    for entry in CATALOG.values():
+        if entry.mode != "direct":
+            continue
+        for spec in entry.artifacts:
+            total += 1
+            if spec.expected_sha256:
+                pinned += 1
+                state = f"PINNED ({spec.expected_sha256[:16]}...)"
+            else:
+                state = "UNPINNED (recorded on first verified --fetch)"
+            print(f"  {entry.name:<20} {spec.rel_path:<52} {state}")
+    print(f"\nSummary: {pinned}/{total} direct artifacts have static expected_sha256 pins.")
+    return 0
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="Optional opt-in fetcher & SHA-256 verifier for Tier 3 real-world corpora."
     )
     parser.add_argument("--list", action="store_true", help="List cataloged corpora and licenses (offline)")
+    parser.add_argument("--pin-status", action="store_true", help="Report static SHA-256 pin coverage for direct artifacts (offline)")
     parser.add_argument(
         "--instructions",
         nargs="?",
@@ -564,6 +584,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.list:
         return cmd_list()
+    if args.pin_status:
+        return cmd_pin_status()
     if args.instructions is not None:
         sel = args.instructions if args.instructions else None
         if sel and sel not in CATALOG:

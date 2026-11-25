@@ -39,6 +39,7 @@ TIER_SPECS: Dict[str, Dict[str, int]] = {
         "ndjson_bytes": 768 * 1024,
         "syslog_bytes": 768 * 1024,
         "multi_bytes": 384 * 1024,
+        "multi_full_bytes": 256 * 1024,
         "adv_bytes": 512 * 1024,
         "comp_prose_sub_bytes": 256 * 1024,
         "comp_code_bundle_limit": 20,
@@ -50,6 +51,7 @@ TIER_SPECS: Dict[str, Dict[str, int]] = {
         "ndjson_bytes": 12 * 1024 * 1024,
         "syslog_bytes": 12 * 1024 * 1024,
         "multi_bytes": 6 * 1024 * 1024,
+        "multi_full_bytes": 2 * 1024 * 1024,
         "adv_bytes": 8 * 1024 * 1024,
         "comp_prose_sub_bytes": 4 * 1024 * 1024,
         "comp_code_bundle_limit": 160,
@@ -61,6 +63,7 @@ TIER_SPECS: Dict[str, Dict[str, int]] = {
         "ndjson_bytes": 96 * 1024 * 1024,
         "syslog_bytes": 96 * 1024 * 1024,
         "multi_bytes": 32 * 1024 * 1024,
+        "multi_full_bytes": 16 * 1024 * 1024,
         "adv_bytes": 32 * 1024 * 1024,
         "comp_prose_sub_bytes": 16 * 1024 * 1024,
         "comp_code_bundle_limit": 400,
@@ -451,6 +454,7 @@ def _gen_code_tree(tree_dir: Path, target_bytes: int, n_files: int, seed: int, v
         "src/core", "src/net", "src/parser", "src/storage",
         "src/crypto", "src/search", "src/metrics", "src/runtime",
         "tests/unit", "tests/integration", "docs", "config", "scripts", "pkg/api",
+        "src/core/sub/deep",
     ]
     exts_weighted = [
         ".zig", ".zig", ".zig",
@@ -462,10 +466,19 @@ def _gen_code_tree(tree_dir: Path, target_bytes: int, n_files: int, seed: int, v
         ".md", ".json", ".toml",
     ]
 
-    # Write realistic .gitignore AND .ignore (so both git-repo and standalone rg/wg-cli honor ignore rules)
+    # Write realistic .gitignore, .ignore, .rgignore, and hidden dotfile
     ignore_rules = "build/\n*.o\n*.tmp\ntarget/debug/\n__pycache__/\n"
     (tree_dir / ".gitignore").write_text(ignore_rules, encoding="utf-8")
     (tree_dir / ".ignore").write_text(ignore_rules, encoding="utf-8")
+    (tree_dir / ".rgignore").write_text("*.rgskip\n", encoding="utf-8")
+    (tree_dir / ".env.sample").write_text("CODE_TREE_HIDDEN_ENV=1\nreturn_mode=fast\n", encoding="utf-8")
+    # Nested .gitignore + .ignore with !negation under tests/unit (matching root .gitignore + .ignore pair)
+    (tree_dir / "tests" / "unit").mkdir(parents=True, exist_ok=True)
+    unit_ignore = "*.tmp\n!keep_unit.tmp\n"
+    (tree_dir / "tests" / "unit" / ".gitignore").write_text(unit_ignore, encoding="utf-8")
+    (tree_dir / "tests" / "unit" / ".ignore").write_text(unit_ignore, encoding="utf-8")
+    (tree_dir / "tests" / "unit" / "drop_unit.tmp").write_text("ignored tmp file\n", encoding="utf-8")
+    (tree_dir / "tests" / "unit" / "keep_unit.tmp").write_text("negated visible tmp file\n", encoding="utf-8")
 
     # Create ignored binary build/*.o artifacts (~20 files)
     build_dir = tree_dir / "build"
@@ -486,7 +499,8 @@ def _gen_code_tree(tree_dir: Path, target_bytes: int, n_files: int, seed: int, v
         if sub == "docs":
             ext = ".md"
         elif sub == "config":
-            ext = ".json" if (i & 1) == 0 else ".toml"
+            # Use quotient so config/ genuinely alternates .json and .toml even if len(subdirs) is even
+            ext = ".json" if ((i // len(subdirs)) & 1) == 0 else ".toml"
         elif sub == "scripts":
             ext = ".py"
         else:
@@ -530,6 +544,13 @@ def _gen_logs_ndjson(out_path: Path, target_bytes: int, seed: int, pool: List[st
     ts_ms = 1747200000000  # 2025-05-14T05:20:00.000Z
     idx = 0
 
+    triage_codes = (
+        "PANIC", "DEADLOCK", "TIMEOUT", "OOMKilled", "ECONNRESET", "EPIPE",
+        "CircuitOpen", "RateLimited", "ChecksumMismatch", "AuthDenied", "DiskFull",
+        "QueueOverflow", "TLSHandshake", "ShardUnavailable", "CorruptFrame",
+    )
+    n_tc = len(triage_codes)
+
     while cur_bytes < target_bytes:
         ts_ms += rr(1, 35)
         sec = ts_ms // 1000
@@ -550,6 +571,8 @@ def _gen_logs_ndjson(out_path: Path, target_bytes: int, seed: int, pool: List[st
         trace_id = f"{getbits(64):016x}"
         lat_ms = round(0.4 + (rr(1, 5000) / 10.0), 2)
         msg = " ".join(pool[getbits(16)] for _ in range(rr(6, 15)))
+        if (idx % 37) == 0:
+            msg = f"{triage_codes[(idx // 37) % n_tc]}: {msg}"
 
         # ~0.5% long minified JSON payload lines (4 KiB - 48 KiB)
         if idx > 0 and (idx % 200) == 17:
@@ -605,6 +628,14 @@ def _gen_logs_access_syslog(out_path: Path, target_bytes: int, seed: int, pool: 
     cur_bytes = 0
     sec = 0
     idx = 0
+    syslog_sev_events = (
+        ("WARN", "cache_miss"), ("WARN", "slow_query"), ("WARN", "backpressure"), ("WARN", "lock_wait"),
+        ("ERROR", "ECONNRESET"), ("ERROR", "ECONNREFUSED"), ("ERROR", "ETIMEDOUT"), ("ERROR", "auth_fail"),
+        ("ERROR", "token_expired"), ("ERROR", "tls_alert"), ("ERROR", "tx_rollback"), ("ERROR", "circuit_open"),
+        ("FATAL", "OOM_KILLER"), ("FATAL", "SEGFAULT"), ("CRITICAL", "wal_corrupt"), ("CRITICAL", "raft_split"),
+        ("TIMEOUT", "disk_stall"), ("TIMEOUT", "probe_failed"), ("WARN", "dropped_pkt"), ("ERROR", "pool_exhausted"),
+    )
+    n_sev = len(syslog_sev_events)
 
     while cur_bytes < target_bytes:
         sec += rr(0, 3)
@@ -638,15 +669,19 @@ def _gen_logs_access_syslog(out_path: Path, target_bytes: int, seed: int, pool: 
             )
             if (idx % 19) == 0:
                 line = f"{ts_hdr} {host} {d}[{pid}]: ERROR [http] req={getbits(48):012x} upstream timeout from {ip}: {msg}"
+            elif (idx % 23) == 0:
+                sev, ev_code = syslog_sev_events[(idx // 23) % n_sev]
+                line = f"{ts_hdr} {host} {d}[{pid}]: {sev} [sys] code={ev_code} peer={ip}: {msg}"
             else:
                 line = f"{ts_hdr} {host} {d}[{pid}]: info worker peer={ip} {msg}"
             lines.append(line)
             cur_bytes += len(line) + 1
         else:
             # Multi-line error stack trace (~10% of blocks -> excellent for -U queries)
+            # Use quotient (idx // 10) because kind == 9 means idx is always odd.
             host = hosts[rr(n_h)].split(".")[0]
             req_hex = f"{getbits(48):012x}"
-            if (idx & 1) == 0:
+            if ((idx // 10) & 1) == 0:
                 block = [
                     f"May 14 {hh:02d}:{mm:02d}:{ss:02d} {host} worker[{rr(200, 9999)}]: ERROR [http] req={req_hex} unhandled exception",
                     "Traceback (most recent call last):",
@@ -724,10 +759,12 @@ def _gen_multilingual_triplet(
             line = " ".join(parts) + " — " + " ".join(vocab[rr(n_en)] for _ in range(rr(4, 10))) + "."
         else:
             # Bilingual English + Chinese + calibrated needles ('system', 'café' GBK-encodable!)
+            # Use quotient (idx // 10) because mode == 9 implies idx % 10 == 9.
+            b_idx = idx // 10
             en_part = " ".join(vocab[rr(n_en)] for _ in range(rr(6, 16)))
             zh_part = "".join(zh[rr(n_zh)] for _ in range(rr(4, 10)))
-            needle = " MULTILINGUAL_NEEDLE" if (idx % 50) == 0 else ""
-            extra_tok = " system café" if (idx % 20) == 0 else (" system" if (idx % 10) == 0 else "")
+            needle = " MULTILINGUAL_NEEDLE" if (b_idx % 5) == 0 else ""
+            extra_tok = " system café" if (b_idx % 2) == 0 else " system"
             line = f"{en_part.capitalize()}{needle}{extra_tok}: {zh_part} ({rr(10, 9999)} ms)."
 
         lines.append(line)
@@ -746,6 +783,55 @@ def _gen_multilingual_triplet(
     (out_dir / "multilingual_utf8.txt").write_bytes(utf8_bytes)
     (out_dir / "multilingual_gbk.txt").write_bytes(gbk_bytes)
     (out_dir / "multilingual_utf16le.txt").write_bytes(utf16le_bytes)
+
+
+def _gen_multilingual_full_utf8(out_path: Path, target_bytes: int, seed: int, vocab: List[str]) -> None:
+    """Generate standalone full-Unicode UTF-8 prose (Korean Hangul, Arabic, Emoji/4-byte, combining marks, CJK, Cyrillic, Greek)."""
+    rng = random.Random(seed)
+    rr = rng.randrange
+    ko = lexicon.KO_WORDS
+    ar = lexicon.AR_WORDS
+    zh = lexicon.ZH_WORDS
+    ja = lexicon.JA_WORDS
+    ru = lexicon.RU_WORDS
+    el = lexicon.EL_WORDS
+    emoji = lexicon.EMOJI_TOKENS
+    n_ko, n_ar, n_zh, n_ja, n_ru, n_el, n_em, n_en = (
+        len(ko), len(ar), len(zh), len(ja), len(ru), len(el), len(emoji), len(vocab)
+    )
+    fold_samples = ("Kelvin", "Kelvin", "ſearch", "straße", "STRAẞE", "İstanbul", "café", "cafe\u0301")
+
+    lines: List[str] = []
+    cur_bytes = 0
+    idx = 0
+    while cur_bytes < target_bytes:
+        m = idx % 6
+        if m == 0:
+            parts = [ko[rr(n_ko)] for _ in range(rr(6, 15))]
+            tag = " 검색엔진" if ((idx // 6) % 5) == 0 else ""
+            line = f"{' '.join(parts)}{tag} {emoji[rr(n_em)]} [{vocab[rr(n_en)]}-{rr(100, 9999)}]."
+        elif m == 1:
+            parts = [ar[rr(n_ar)] for _ in range(rr(6, 14))]
+            line = f"{' '.join(parts)} — {vocab[rr(n_en)]} {emoji[rr(n_em)]} ({rr(10, 999)})."
+        elif m == 2:
+            parts = [zh[rr(n_zh)] for _ in range(rr(6, 14))]
+            line = f"{'，'.join(parts[:3])}：{''.join(parts[3:])} {emoji[rr(n_em)]} ({vocab[rr(n_en)]})."
+        elif m == 3:
+            parts = [ja[rr(n_ja)] for _ in range(rr(6, 14))]
+            line = f"{'、'.join(parts[:3])}：{''.join(parts[3:])} {emoji[rr(n_em)]}."
+        elif m == 4:
+            parts = [ru[rr(n_ru)] for _ in range(rr(5, 12))] + [el[rr(n_el)] for _ in range(rr(3, 6))]
+            line = f"{' '.join(parts)} ({fold_samples[rr(len(fold_samples))]}) {emoji[rr(n_em)]}."
+        else:
+            b = idx // 6
+            en_part = " ".join(vocab[rr(n_en)] for _ in range(rr(5, 12)))
+            needle = " FULL_UNICODE_NEEDLE" if (b % 7) == 0 else ""
+            line = f"{en_part.capitalize()}{needle} {ko[rr(n_ko)]} {ar[rr(n_ar)]} {fold_samples[rr(len(fold_samples))]} {emoji[rr(n_em)]}."
+        lines.append(line)
+        cur_bytes += len(line.encode("utf-8")) + 1
+        idx += 1
+
+    out_path.write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
 
 
 def _gen_adversarial_prefilter(out_path: Path, target_bytes: int, seed: int, vocab: List[str]) -> None:
@@ -802,10 +888,14 @@ def _gen_adversarial_prefilter(out_path: Path, target_bytes: int, seed: int, voc
             r = idx % 100
             if r == 7:
                 tok = "AKIA" + rand_str(alnum_up, 16)
+            elif r == 19:
+                tok = "glpat-" + rand_str(alnum_mix, 20)
             elif r == 23:
                 tok = "ghp_" + rand_str(alnum_mix, 36)
             elif r == 41:
                 tok = "sk_live_" + rand_str(alnum_mix, 24)
+            elif r == 53:
+                tok = "eyJhbGciOiJIUzI1NiJ9." + rand_str(alnum_mix, 28)
             elif r == 59:
                 tok = f"xoxb-{rr(1000000000, 9999999999)}-{rand_str(alnum_mix, 20)}"
             elif r == 77:
@@ -842,12 +932,20 @@ def _gen_compressed_standard(
     sub = prose_bytes[: cut + 1] if cut > 0 else prose_bytes[:prose_sub_size]
 
     (cmp_dir / "prose_en_sub.txt.gz").write_bytes(_run_cli(["gzip", "-n", "-6", "-c"], sub))
+    # 3-member concatenated gzip for Tier 1 multi-member streaming/indexing
+    s1 = len(sub) // 3
+    s2 = (2 * len(sub)) // 3
+    (cmp_dir / "prose_en_sub_multimember.txt.gz").write_bytes(
+        _run_cli(["gzip", "-n", "-6", "-c"], sub[:s1])
+        + _run_cli(["gzip", "-n", "-6", "-c"], sub[s1:s2])
+        + _run_cli(["gzip", "-n", "-6", "-c"], sub[s2:])
+    )
     (cmp_dir / "prose_en_sub.txt.zst").write_bytes(_run_cli(["zstd", "-q", "-3", "-c"], sub))
     (cmp_dir / "prose_en_sub.txt.xz").write_bytes(_run_cli(["xz", "-1", "-c"], sub))
     (cmp_dir / "prose_en_sub.txt.bz2").write_bytes(_run_cli(["bzip2", "-6", "-c"], sub))
     (cmp_dir / "prose_en_sub.txt.lz4").write_bytes(_run_cli(["lz4", "-q", "-1", "-c"], sub))
 
-    # Deterministic code_bundle.tar.gz and code_bundle.zip
+    # Deterministic code_bundle.tar.gz, code_bundle.tar.zst, and code_bundle.zip
     selected = sorted(code_files)[:bundle_limit]
     tar_buf = io.BytesIO()
     with tarfile.open(fileobj=tar_buf, mode="w", format=tarfile.GNU_FORMAT) as tf:
@@ -863,7 +961,9 @@ def _gen_compressed_standard(
             ti.uname = "root"
             ti.gname = "root"
             tf.addfile(ti, io.BytesIO(raw))
-    (cmp_dir / "code_bundle.tar.gz").write_bytes(_run_cli(["gzip", "-n", "-6", "-c"], tar_buf.getvalue()))
+    tar_raw = tar_buf.getvalue()
+    (cmp_dir / "code_bundle.tar.gz").write_bytes(_run_cli(["gzip", "-n", "-6", "-c"], tar_raw))
+    (cmp_dir / "code_bundle.tar.zst").write_bytes(_run_cli(["zstd", "-q", "-3", "-c"], tar_raw))
 
     zip_buf = io.BytesIO()
     with zipfile.ZipFile(zip_buf, mode="w") as zf:
@@ -905,6 +1005,7 @@ def generate_tier(corpus_root: Path, tier: str, seed: int) -> None:
     _gen_logs_ndjson(out_dir / "logs_ndjson.jsonl", spec["ndjson_bytes"], seed ^ tier_salt ^ 3, pool)
     _gen_logs_access_syslog(out_dir / "logs_access_syslog.log", spec["syslog_bytes"], seed ^ tier_salt ^ 4, pool)
     _gen_multilingual_triplet(out_dir, spec["multi_bytes"], seed ^ tier_salt ^ 5, vocab)
+    _gen_multilingual_full_utf8(out_dir / "multilingual_full_utf8.txt", spec["multi_full_bytes"], seed ^ tier_salt ^ 7, vocab)
     _gen_adversarial_prefilter(out_dir / "adversarial_prefilter.txt", spec["adv_bytes"], seed ^ tier_salt ^ 6, vocab)
     _gen_compressed_standard(
         out_dir,

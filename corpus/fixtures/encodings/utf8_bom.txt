@@ -1,0 +1,9 @@
+﻿EngineStatus=READY req-1001 检索引擎初始化完成，加载词典与矢量索引。
+WorkerNode=02 req-1002 日志流式扫描开始，监控吞吐量与内存预算。
+EngineStatus=ACTIVE req-1003 多语言文本处理模块验证中文、日文高速検索与英文混排。
+AuditRecord=OK req-1004 编码转换器保持字节偏移映射与行号完全一致。
+EngineStatus=READY req-1005 检索引擎在分块流式读取下输出完全相同的匹配结果。
+MetricsFlush=OK req-1006 压缩归档解压与安全限额校验已全部启用。
+EngineStatus=ACTIVE req-1007 检索引擎执行多模式匹配并统计候选误报率。
+AuditRecord=OK req-1008 Кириллица тест: проверка перекодировки без потерь.
+EngineStatus=DONE req-1009 最终校验通过，检索引擎正常关闭。

@@ -1,0 +1,1 @@
+Inside ignored_subtree/: WALK_EXT_NEEDLE

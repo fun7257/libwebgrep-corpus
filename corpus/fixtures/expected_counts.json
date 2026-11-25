@@ -15,6 +15,12 @@
       },
       "line_count": 420
     },
+    "redos_extended.txt": {
+      "counts": {
+        "REDOS_EXT_SENTINEL": 1
+      },
+      "line_count": 10
+    },
     "redos_traps.txt": {
       "counts": {
         "REDOS_SENTINEL_MATCH": 1
@@ -37,6 +43,38 @@
       },
       "first_nul_offset": 98304
     },
+    "binary_nul_64k_edge.bin": {
+      "counts": {
+        "AFTER_64K_NUL": 1,
+        "BEFORE_64K_NUL": 2
+      },
+      "first_nul_offset": 65536
+    },
+    "blank_lines.txt": {
+      "crlf_lines": 5,
+      "lf_lines": 5,
+      "line_count": 10
+    },
+    "buffer_edge_lines.txt": {
+      "counts": {
+        "EDGE_END": 6,
+        "EDGE_START": 6
+      },
+      "line_count": 6,
+      "line_lengths": [
+        4095,
+        4096,
+        4097,
+        65535,
+        65536,
+        65537
+      ]
+    },
+    "cr_only_mixed.txt": {
+      "counts": {
+        "CR_MARKER": 4
+      }
+    },
     "crlf_mixed.txt": {
       "counts": {
         "BOUNDARY_HIT": 4
@@ -45,6 +83,13 @@
       "lf_lines": 3,
       "line_count": 7,
       "trailing_newline": false
+    },
+    "dense_matches_line.txt": {
+      "counts": {
+        "DENSE_TOK": 256,
+        "aba_non_overlapping": 50
+      },
+      "line_count": 2
     },
     "empty.txt": {
       "line_count": 0,
@@ -65,6 +110,13 @@
         34
       ]
     },
+    "null_data_records.bin": {
+      "counts": {
+        "EMBEDDED_NL_HIT": 2,
+        "NULLREC_HIT": 4
+      },
+      "record_count": 7
+    },
     "single_byte.txt": {
       "line_count": 1,
       "size_bytes": 1
@@ -74,6 +126,18 @@
     "archive_entries": 3,
     "archive_long_path_len": 131,
     "archive_needle_count": 3,
+    "archive_pax.tar": {
+      "archive_needle_count": 3,
+      "entries": 3
+    },
+    "nested_depth3.zip": {
+      "counts": {
+        "DEPTH1_NEEDLE": 1,
+        "DEPTH2_NEEDLE": 1,
+        "DEPTH3_NEEDLE": 1
+      },
+      "depth": 3
+    },
     "nested_zip_inner_tar_gz": "inner/bundle.tar.gz",
     "sample.txt": {
       "counts": {
@@ -84,12 +148,63 @@
       "line_count": 210,
       "size_bytes": 14865
     },
+    "sample.txt.br": {
+      "decompressed_bytes": 14865,
+      "size_bytes": 6851
+    },
+    "sample.txt.deflate": {
+      "decompressed_bytes": 14865,
+      "size_bytes": 6930
+    },
+    "sample.txt.zlib": {
+      "decompressed_bytes": 14865,
+      "size_bytes": 6936
+    },
     "sample_multimember.txt.gz": {
       "decompressed_bytes": 14865,
       "members": 3
+    },
+    "sample_seekable.txt.zst": {
+      "decompressed_bytes": 14865,
+      "frames": 4,
+      "size_bytes": 8155
     }
   },
   "encodings": {
+    "big5.txt": {
+      "counts": {
+        "BIG5_NEEDLE": 3,
+        "檢索引擎": 3,
+        "繁體中文": 2
+      },
+      "line_count": 6
+    },
+    "euc_jp.txt": {
+      "counts": {
+        "EUCJP_NEEDLE": 3,
+        "正規表現": 2,
+        "高速検索": 3
+      },
+      "line_count": 6
+    },
+    "euc_kr.txt": {
+      "counts": {
+        "EUCKR_NEEDLE": 3,
+        "검색엔진": 3,
+        "유니코드": 2
+      },
+      "line_count": 6
+    },
+    "gb18030_4byte.txt": {
+      "counts": {
+        "GB18030_NEEDLE": 3,
+        "€": 2,
+        "检索引擎": 2,
+        "🔍": 2,
+        "𠀀": 2
+      },
+      "line_count": 6
+    },
     "latin1_sample.txt": {
       "counts": {
         "LATIN1_MARKER": 3,
@@ -104,9 +219,25 @@
         "VALID_NEEDLE_OK": 6
       },
       "injected_invalid_sequences": 12,
+      "invalid_byte_positions": 25,
       "line_count": 11,
       "malformed_lines": 9
     },
+    "shift_jis.txt": {
+      "counts": {
+        "SHIFTJIS_NEEDLE": 3,
+        "正規表現": 2,
+        "高速検索": 3
+      },
+      "line_count": 6
+    },
+    "transcoded_extended_files": [
+      "utf8_bom.txt",
+      "utf16le_nobom.txt",
+      "utf16be_nobom.txt",
+      "utf32le_bom.txt",
+      "utf32be_bom.txt"
+    ],
     "transcoded_triplet": {
       "counts": {
         "EngineStatus": 5,
@@ -121,6 +252,22 @@
       ],
       "line_count": 9
     },
+    "utf8_chunk_boundary.txt": {
+      "counts": {
+        "CHUNK_BOUNDARY_NEEDLE": 5,
+        "中文边界": 5,
+        "🔍": 7
+      },
+      "line_count": 1361,
+      "size_bytes": 73773,
+      "straddle_offsets": [
+        4096,
+        8192,
+        16384,
+        32768,
+        65536
+      ]
+    },
     "utf8_multilingual.txt": {
       "counts": {
         "Kelvin": 3,
@@ -132,19 +279,66 @@
         "🔍": 2
       },
       "line_count": 18
+    },
+    "windows1251.txt": {
+      "counts": {
+        "WIN1251_NEEDLE": 3,
+        "алгоритм": 3,
+        "поиска": 2
+      },
+      "line_count": 6
+    },
+    "windows1252.txt": {
+      "counts": {
+        "WIN1252_NEEDLE": 3,
+        "café": 2,
+        "€": 4
+      },
+      "line_count": 6
     }
   },
-  "generator_version": "1.0.0",
+  "generator_version": "1.1.0",
   "security": {
+    "corrupt_truncated.bz2": {
+      "size_bytes": 2875
+    },
     "corrupt_truncated.gz": {
       "size_bytes": 3162
+    },
+    "corrupt_truncated.lz4": {
+      "size_bytes": 4788
+    },
+    "corrupt_truncated.tar": {
+      "size_bytes": 700
+    },
+    "corrupt_truncated.xz": {
+      "size_bytes": 3207
+    },
+    "corrupt_truncated.zip": {
+      "size_bytes": 2410
     },
     "corrupt_truncated.zst": {
       "size_bytes": 3215
     },
+    "many_entries.tar": {
+      "counts": {
+        "MANY_ENTRY_NEEDLE": 250
+      },
+      "entry_count": 250
+    },
     "zip_bomb.gz": {
       "compressed_bytes": 10209,
       "compression_ratio": 1027.11,
+      "decompressed_bytes": 10485760
+    },
+    "zip_bomb.zip": {
+      "compressed_bytes": 10318,
+      "compression_ratio": 1016.26,
+      "decompressed_bytes": 10485760
+    },
+    "zip_bomb.zst": {
+      "compressed_bytes": 338,
+      "compression_ratio": 31022.96,
       "decompressed_bytes": 10485760
     },
     "zip_slip.tar": {
@@ -156,6 +350,11 @@
       "malicious_entries": 4,
       "safe_entries": 1,
       "symlink_entries": 1
+    },
+    "zip_slip_hardlink.tar": {
+      "hardlink_entries": 1,
+      "malicious_entries": 2,
+      "safe_entries": 1
     }
   },
   "seed": 6288505328582088752,
@@ -193,6 +392,44 @@
       "script.sh",
       "sub/keep.bak",
       "util.js"
+    ]
+  },
+  "walk_tree_extended": {
+    "big_visible_size_bytes": 11365,
+    "hidden_files": [
+      ".gitignore",
+      ".hidden_dir/inside_hidden.txt",
+      ".ignore",
+      ".rgignore"
+    ],
+    "ignored_files": [
+      "dropped.ignored_ext",
+      "ignored_subtree/hidden_below.txt",
+      "rgignored_ext.txt",
+      "root_only_ignored.txt"
+    ],
+    "needle_in_visible_text_files": 7,
+    "visible_default_all_count": 9,
+    "visible_default_all_files": [
+      "big_visible.txt",
+      "deep/a/b/c/d/leaf.txt",
+      "dir with spaces/file name.txt",
+      "empty_visible.txt",
+      "negated_root.ignored_ext",
+      "nested/root_only_ignored.txt",
+      "unicode_文件.txt",
+      "unignored_by_dotignore.override_test",
+      "visible_binary.bin"
+    ],
+    "visible_default_text_files": [
+      "big_visible.txt",
+      "deep/a/b/c/d/leaf.txt",
+      "dir with spaces/file name.txt",
+      "empty_visible.txt",
+      "negated_root.ignored_ext",
+      "nested/root_only_ignored.txt",
+      "unicode_文件.txt",
+      "unignored_by_dotignore.override_test"
     ]
   }
 }

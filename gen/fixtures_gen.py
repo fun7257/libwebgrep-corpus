@@ -12,10 +12,12 @@ import json
 import os
 import random
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
 import zipfile
+import zlib
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -23,6 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import lexicon  # noqa: E402
 
 FIXTURE_SEED = 0x5745_4247_4649_5830  # "WEBGFIX0"
+FIXTURE_EXT_SEED = 0x5745_4247_4558_5431  # "WEBGEXT1" (isolated PRNG for additive v1.1 fixtures)
 FIXED_MTIME = 1700000000
 FIXED_ZIP_TIME = (2025, 1, 1, 0, 0, 0)
 
@@ -183,6 +186,7 @@ def _build_encodings(root: Path, expected: Dict) -> None:
             "line_count": len(malformed_chunks),
             "malformed_lines": 9,
             "injected_invalid_sequences": 12,
+            "invalid_byte_positions": 25,
             "counts": {
                 "VALID_NEEDLE_OK": malformed_data.count(b"VALID_NEEDLE_OK"),
             },
@@ -723,6 +727,593 @@ def _build_walk_tree(root: Path, expected: Dict) -> None:
     }
 
 
+def _build_seekable_zstd(data: bytes, n_frames: int = 4) -> bytes:
+    """Build an official Zstd Seekable Format stream (skippable seek-table frame 0x184D2A5E / 0x8F92EAB1)."""
+    n = len(data)
+    step = (n + n_frames - 1) // n_frames
+    comp_frames: List[bytes] = []
+    entries: List[Tuple[int, int]] = []
+    for i in range(n_frames):
+        lo = i * step
+        hi = min(n, (i + 1) * step)
+        if lo >= n:
+            break
+        chunk = data[lo:hi]
+        comp = _run_cli(["zstd", "-q", "-3", "-c"], chunk)
+        comp_frames.append(comp)
+        entries.append((len(comp), len(chunk)))
+
+    num_frames = len(entries)
+    frame_size = num_frames * 8 + 9
+    table = bytearray()
+    table += struct.pack("<II", 0x184D2A5E, frame_size)
+    for csz, usz in entries:
+        table += struct.pack("<II", csz, usz)
+    table += struct.pack("<IBI", num_frames, 0x00, 0x8F92EAB1)
+    return b"".join(comp_frames) + bytes(table)
+
+
+def _build_extended_fixtures(root: Path, rng_ext: random.Random, vocab_pool: List[str], expected: Dict) -> None:
+    """Additive v1.1 Tier 0 fixtures using an isolated PRNG so all v1.0 fixture hashes stay bit-for-bit identical."""
+    enc_dir = root / "encodings"
+    bnd_dir = root / "boundaries"
+    adv_dir = root / "adversarial"
+    cmp_dir = root / "compressed"
+    sec_dir = root / "security"
+    wte_dir = root / "walk_tree_extended"
+
+    # ------------------------------------------------------------------
+    # 1. Extended Encodings (full 17-encoding matrix + UTF-8 chunk boundary)
+    # ------------------------------------------------------------------
+    canonical_text = (enc_dir / "gbk_sample.txt").read_bytes().decode("gbk")
+    _write_bytes(enc_dir / "utf8_bom.txt", b"\xef\xbb\xbf" + canonical_text.encode("utf-8"))
+    _write_bytes(enc_dir / "utf16le_nobom.txt", canonical_text.encode("utf-16-le"))
+    _write_bytes(enc_dir / "utf16be_nobom.txt", canonical_text.encode("utf-16-be"))
+    _write_bytes(enc_dir / "utf32le_bom.txt", b"\xff\xfe\x00\x00" + canonical_text.encode("utf-32-le"))
+    _write_bytes(enc_dir / "utf32be_bom.txt", b"\x00\x00\xfe\xff" + canonical_text.encode("utf-32-be"))
+
+    gb18030_lines = [
+        "GB18030_NEEDLE 四字节汉字测试：𠀀 (U+20000) 与 检索引擎 编码验证。",
+        "音乐符号四字节序列：𝄞 (U+1D11E) 和表情符号 🔍 (U+1F50D)。",
+        "GB18030_NEEDLE 欧元符号 € (U+20AC) 与多语言混合文本处理。",
+        "标准兼容行：检索引擎保持字节偏移映射与行号完全精确。",
+        "扩展示例：𠀁 (U+20001) 与 𪚥 (U+2A6A5) 超出 GBK 双字节范围。",
+        "GB18030_NEEDLE 结束标记：𠀀 𝄞 🔍 €。",
+    ]
+    gb18030_text = "\n".join(gb18030_lines) + "\n"
+    gb18030_bytes = gb18030_text.encode("gb18030")
+    assert gb18030_bytes.decode("gb18030") == gb18030_text
+    try:
+        gb18030_text.encode("gbk")
+        raise AssertionError("gb18030_4byte.txt unexpectedly encoded cleanly as GBK")
+    except UnicodeEncodeError:
+        pass
+    _write_bytes(enc_dir / "gb18030_4byte.txt", gb18030_bytes)
+
+    ja_lines = [
+        "SHIFTJIS_NEEDLE 日本語テキスト高速検索エンジンの検証データです。",
+        "正規表現とマルチリテラル検索を線形時間で処理します。",
+        "SHIFTJIS_NEEDLE ストリーミング変換で高速検索と行番号を保持します。",
+        "東京と大阪のログ解析システムで正規表現の一致数を確認します。",
+        "高速検索の境界テストと文字コード変換の整合性を保証します。",
+        "SHIFTJIS_NEEDLE 検証完了。",
+    ]
+    shift_jis_text = "\n".join(ja_lines) + "\n"
+    shift_jis_bytes = shift_jis_text.encode("shift_jis")
+    assert shift_jis_bytes.decode("shift_jis") == shift_jis_text
+    _write_bytes(enc_dir / "shift_jis.txt", shift_jis_bytes)
+
+    euc_jp_text = shift_jis_text.replace("SHIFTJIS_NEEDLE", "EUCJP_NEEDLE")
+    euc_jp_bytes = euc_jp_text.encode("euc_jp")
+    assert euc_jp_bytes.decode("euc_jp") == euc_jp_text
+    _write_bytes(enc_dir / "euc_jp.txt", euc_jp_bytes)
+
+    big5_lines = [
+        "BIG5_NEEDLE 繁體中文高效能檢索引擎測試樣本資料。",
+        "分散式日誌掃描系統支援多編碼串流轉換與偏移映射。",
+        "BIG5_NEEDLE 檢索引擎在分塊讀取模式下維持完全一致的結果。",
+        "繁體中文與英數字元混排時仍正確計算詞邊界與行號。",
+        "壓縮歸檔解壓縮與安全限額防護皆已啟用，檢索引擎運作正常。",
+        "BIG5_NEEDLE 測試結束。",
+    ]
+    big5_text = "\n".join(big5_lines) + "\n"
+    big5_bytes = big5_text.encode("big5")
+    assert big5_bytes.decode("big5") == big5_text
+    _write_bytes(enc_dir / "big5.txt", big5_bytes)
+
+    euc_kr_lines = [
+        "EUCKR_NEEDLE 고성능 한국어 텍스트 검색엔진 검증 데이터입니다.",
+        "유니코드 단어 경계와 스트리밍 인코딩 변환을 정확히 처리합니다.",
+        "EUCKR_NEEDLE 검색엔진은 정규표현식과 다중 패턴을 선형 시간에 실행합니다.",
+        "서울과 부산 서버 로그에서 유니코드 오프셋 매핑을 검증합니다.",
+        "압축 해제와 보안 한도 검사를 통과한 검색엔진 상태가 정상입니다.",
+        "EUCKR_NEEDLE 검증 완료.",
+    ]
+    euc_kr_text = "\n".join(euc_kr_lines) + "\n"
+    euc_kr_bytes = euc_kr_text.encode("euc_kr")
+    assert euc_kr_bytes.decode("euc_kr") == euc_kr_text
+    _write_bytes(enc_dir / "euc_kr.txt", euc_kr_bytes)
+
+    win1252_lines = [
+        "WIN1252_NEEDLE Price: €42.50 at the “Grand Café” — trademark™ verified.",
+        "Smart quotes ‘single’ and “double” plus ellipsis… sit in CP1252 0x80–0x9F.",
+        "WIN1252_NEEDLE Le café coûte €12,90 — résumé naïve très précis.",
+        "Em-dash—en-dash–dagger† and permille‰ require Windows-1252 mapping.",
+        "Another café order for €7.25 confirmed by the naïve clerk.",
+        "WIN1252_NEEDLE End of CP1252 fixture (€, ™, —).",
+    ]
+    win1252_text = "\n".join(win1252_lines) + "\n"
+    win1252_bytes = win1252_text.encode("cp1252")
+    assert win1252_bytes.decode("cp1252") == win1252_text
+    try:
+        win1252_text.encode("iso-8859-1")
+        raise AssertionError("windows1252.txt unexpectedly encoded cleanly as ISO-8859-1")
+    except UnicodeEncodeError:
+        pass
+    _write_bytes(enc_dir / "windows1252.txt", win1252_bytes)
+
+    win1251_lines = [
+        "WIN1251_NEEDLE Привет мир! Быстрый алгоритм поиска текста в больших файлах.",
+        "Потоковая перекодировка Windows-1251 сохраняет точные смещения строк.",
+        "WIN1251_NEEDLE Линейный алгоритм регулярных выражений защищает от ReDoS.",
+        "Журнал сервера в Москве подтвердил высокую скорость поиска по архивам.",
+        "Проверка кириллицы: алгоритм обработки многобайтовых границ работает стабильно.",
+        "WIN1251_NEEDLE Завершение теста Windows-1251.",
+    ]
+    win1251_text = "\n".join(win1251_lines) + "\n"
+    win1251_bytes = win1251_text.encode("cp1251")
+    assert win1251_bytes.decode("cp1251") == win1251_text
+    _write_bytes(enc_dir / "windows1251.txt", win1251_bytes)
+
+    # >72 KiB UTF-8 file where 2/3/4-byte sequences straddle exact 4K/8K/16K/32K/64K offsets
+    straddle_targets = [
+        (4096, "é", 1),   # 2-byte UTF-8 straddling 4096
+        (8192, "中", 1),   # 3-byte UTF-8 straddling 8192
+        (16384, "🔍", 2),  # 4-byte UTF-8 straddling 16384
+        (32768, "中", 2),  # 3-byte UTF-8 straddling 32768
+        (65536, "🔍", 1),  # 4-byte UTF-8 straddling 65536
+    ]
+    cb_buf = bytearray()
+    pool_mask = len(vocab_pool) - 1
+    for boundary_off, ch, pre_bytes in straddle_targets:
+        ch_bytes = ch.encode("utf-8")
+        assert len(ch_bytes) > pre_bytes
+        target_start = boundary_off - pre_bytes
+        # Fill lines until close to target_start
+        while len(cb_buf) + 96 < target_start:
+            words = [vocab_pool[rng_ext.getrandbits(16) & pool_mask] for _ in range(9)]
+            cb_buf += (" ".join(words) + ".\n").encode("ascii")
+        # Pad the line so `ch_bytes` begins at exact `target_start`
+        rem = target_start - len(cb_buf)
+        assert rem >= 0
+        if rem > 0:
+            cb_buf += b"x" * rem
+        assert len(cb_buf) == target_start
+        cb_buf += ch_bytes
+        assert len(cb_buf) > boundary_off
+        cb_buf += f" CHUNK_BOUNDARY_NEEDLE boundary={boundary_off} 中文边界 🔍\n".encode("utf-8")
+    # Tail lines to exceed 72 KiB cleanly
+    while len(cb_buf) < 72 * 1024:
+        words = [vocab_pool[rng_ext.getrandbits(16) & pool_mask] for _ in range(10)]
+        cb_buf += (" ".join(words) + ".\n").encode("ascii")
+    cb_bytes = bytes(cb_buf)
+    cb_text = cb_bytes.decode("utf-8")
+    _write_bytes(enc_dir / "utf8_chunk_boundary.txt", cb_bytes)
+
+    expected["encodings"].update({
+        "transcoded_extended_files": [
+            "utf8_bom.txt", "utf16le_nobom.txt", "utf16be_nobom.txt",
+            "utf32le_bom.txt", "utf32be_bom.txt",
+        ],
+        "gb18030_4byte.txt": {
+            "line_count": len(gb18030_lines),
+            "counts": {
+                "GB18030_NEEDLE": gb18030_text.count("GB18030_NEEDLE"),
+                "检索引擎": gb18030_text.count("检索引擎"),
+                "𠀀": gb18030_text.count("𠀀"),
+                "🔍": gb18030_text.count("🔍"),
+                "€": gb18030_text.count("€"),
+            },
+        },
+        "shift_jis.txt": {
+            "line_count": len(ja_lines),
+            "counts": {
+                "SHIFTJIS_NEEDLE": shift_jis_text.count("SHIFTJIS_NEEDLE"),
+                "高速検索": shift_jis_text.count("高速検索"),
+                "正規表現": shift_jis_text.count("正規表現"),
+            },
+        },
+        "euc_jp.txt": {
+            "line_count": len(ja_lines),
+            "counts": {
+                "EUCJP_NEEDLE": euc_jp_text.count("EUCJP_NEEDLE"),
+                "高速検索": euc_jp_text.count("高速検索"),
+                "正規表現": euc_jp_text.count("正規表現"),
+            },
+        },
+        "big5.txt": {
+            "line_count": len(big5_lines),
+            "counts": {
+                "BIG5_NEEDLE": big5_text.count("BIG5_NEEDLE"),
+                "檢索引擎": big5_text.count("檢索引擎"),
+                "繁體中文": big5_text.count("繁體中文"),
+            },
+        },
+        "euc_kr.txt": {
+            "line_count": len(euc_kr_lines),
+            "counts": {
+                "EUCKR_NEEDLE": euc_kr_text.count("EUCKR_NEEDLE"),
+                "검색엔진": euc_kr_text.count("검색엔진"),
+                "유니코드": euc_kr_text.count("유니코드"),
+            },
+        },
+        "windows1252.txt": {
+            "line_count": len(win1252_lines),
+            "counts": {
+                "WIN1252_NEEDLE": win1252_text.count("WIN1252_NEEDLE"),
+                "café": win1252_text.count("café"),
+                "€": win1252_text.count("€"),
+            },
+        },
+        "windows1251.txt": {
+            "line_count": len(win1251_lines),
+            "counts": {
+                "WIN1251_NEEDLE": win1251_text.count("WIN1251_NEEDLE"),
+                "алгоритм": win1251_text.count("алгоритм"),
+                "поиска": win1251_text.count("поиска"),
+            },
+        },
+        "utf8_chunk_boundary.txt": {
+            "size_bytes": len(cb_bytes),
+            "line_count": cb_text.count("\n"),
+            "straddle_offsets": [off for off, _, _ in straddle_targets],
+            "counts": {
+                "CHUNK_BOUNDARY_NEEDLE": cb_text.count("CHUNK_BOUNDARY_NEEDLE"),
+                "中文边界": cb_text.count("中文边界"),
+                "🔍": cb_text.count("🔍"),
+            },
+        },
+    })
+
+    # ------------------------------------------------------------------
+    # 2. Extended Boundaries
+    # ------------------------------------------------------------------
+    null_records = [
+        b"rec01 NULLREC_HIT simple null-terminated record",
+        b"rec02 plain record without needle",
+        b"rec03 NULLREC_HIT record with\nEMBEDDED_NL_HIT across newline inside null record",
+        b"rec04 another plain record\nwith embedded newline",
+        b"rec05 NULLREC_HIT third hit before empty record",
+        b"",
+        b"rec07 NULLREC_HIT final record with\nEMBEDDED_NL_HIT second embedded hit",
+    ]
+    null_data = b"\x00".join(null_records) + b"\x00"
+    _write_bytes(bnd_dir / "null_data_records.bin", null_data)
+
+    cr_mixed = (
+        b"CR_MARKER line 1 lone CR\r"
+        b"CR_MARKER line 2 CRLF\r\n"
+        b"plain line 3 LF\n"
+        b"CR_MARKER line 4 lone CR\r"
+        b"CR_MARKER line 5 trailing LF\n"
+    )
+    _write_bytes(bnd_dir / "cr_only_mixed.txt", cr_mixed)
+
+    def make_edge_line(exact_len: int, tag: str) -> bytes:
+        p = f"EDGE_START {tag} ".encode("ascii")
+        s = f" EDGE_END {tag}".encode("ascii")
+        mid_len = exact_len - len(p) - len(s)
+        parts: List[str] = []
+        cur = 0
+        while cur < mid_len:
+            w = vocab_pool[rng_ext.getrandbits(16) & pool_mask]
+            parts.append(w)
+            cur += len(w) + 1
+        mid = " ".join(parts).encode("ascii")
+        mid = mid[:mid_len] if len(mid) >= mid_len else mid + b" " * (mid_len - len(mid))
+        ln = p + mid + s
+        assert len(ln) == exact_len
+        return ln
+
+    edge_lengths = [4095, 4096, 4097, 65535, 65536, 65537]
+    edge_lines = [make_edge_line(sz, f"E{sz}") for sz in edge_lengths]
+    _write_bytes(bnd_dir / "buffer_edge_lines.txt", b"\n".join(edge_lines) + b"\n")
+
+    nul64_offset = 64 * 1024
+    prose_64 = _make_realistic_prose_lines(rng_ext, vocab_pool, 1100, "EDGE64")
+    prose_64[5] = "BEFORE_64K_NUL " + prose_64[5]
+    prose_64[350] = "BEFORE_64K_NUL " + prose_64[350]
+    joined_64 = ("\n".join(prose_64) + "\n").encode("ascii")
+    assert len(joined_64) > nul64_offset
+    pre_64 = joined_64[: nul64_offset - 1] + b"\n"
+    assert len(pre_64) == nul64_offset and b"\x00" not in pre_64
+    suf_64 = b"\x00BINARY_AT_EXACT_64K\nAFTER_64K_NUL trailing line after 65536 offset.\n"
+    nul64_data = pre_64 + suf_64
+    assert nul64_data.index(b"\x00") == nul64_offset
+    _write_bytes(bnd_dir / "binary_nul_64k_edge.bin", nul64_data)
+
+    dense_line_1 = " ".join("DENSE_TOK" for _ in range(256))
+    dense_line_2 = "ab" * 100 + "a"  # 50 non-overlapping leftmost-first 'aba' matches
+    dense_text = dense_line_1 + "\n" + dense_line_2 + "\n"
+    _write_bytes(bnd_dir / "dense_matches_line.txt", dense_text.encode("ascii"))
+
+    blank_data = b"\n\r\n\n\r\n\n\r\n\n\r\n\n\r\n"
+    _write_bytes(bnd_dir / "blank_lines.txt", blank_data)
+
+    expected["boundaries"].update({
+        "null_data_records.bin": {
+            "record_count": len(null_records),
+            "counts": {
+                "NULLREC_HIT": null_data.count(b"NULLREC_HIT"),
+                "EMBEDDED_NL_HIT": null_data.count(b"EMBEDDED_NL_HIT"),
+            },
+        },
+        "cr_only_mixed.txt": {
+            "counts": {"CR_MARKER": cr_mixed.count(b"CR_MARKER")},
+        },
+        "buffer_edge_lines.txt": {
+            "line_count": len(edge_lines),
+            "line_lengths": edge_lengths,
+            "counts": {"EDGE_START": len(edge_lines), "EDGE_END": len(edge_lines)},
+        },
+        "binary_nul_64k_edge.bin": {
+            "first_nul_offset": nul64_offset,
+            "counts": {
+                "BEFORE_64K_NUL": pre_64.count(b"BEFORE_64K_NUL"),
+                "AFTER_64K_NUL": suf_64.count(b"AFTER_64K_NUL"),
+            },
+        },
+        "dense_matches_line.txt": {
+            "line_count": 2,
+            "counts": {
+                "DENSE_TOK": 256,
+                "aba_non_overlapping": 50,
+            },
+        },
+        "blank_lines.txt": {
+            "line_count": 10,
+            "crlf_lines": 5,
+            "lf_lines": 5,
+        },
+    })
+
+    # ------------------------------------------------------------------
+    # 3. Extended Adversarial ReDoS
+    # ------------------------------------------------------------------
+    redos_ext_lines = [
+        "# Extended ReDoS & polynomial backtracking traps",
+        "a" * 40 + "!",
+        "a" * 80 + "!",
+        "a" * 2048 + "!",
+        "a" * 32 + "b",
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ" * 20 + "!",
+        "αβγδεζηθικλμνξοπρστυφχψω" * 40 + "!",
+        "中文字符连续重复测试序列" * 40 + "!",
+        "0" * 512 + "1" * 512 + "!",
+        "REDOS_EXT_SENTINEL verified linear completion.",
+    ]
+    redos_ext_text = "\n".join(redos_ext_lines) + "\n"
+    _write_bytes(adv_dir / "redos_extended.txt", redos_ext_text.encode("utf-8"))
+    expected["adversarial"]["redos_extended.txt"] = {
+        "line_count": len(redos_ext_lines),
+        "counts": {"REDOS_EXT_SENTINEL": 1},
+    }
+
+    # ------------------------------------------------------------------
+    # 4. Extended Compressed & Archive Formats
+    # ------------------------------------------------------------------
+    sample_bytes = (cmp_dir / "sample.txt").read_bytes()
+    tar_bytes = (cmp_dir / "archive.tar").read_bytes()
+
+    zlib_bytes = zlib.compress(sample_bytes, level=6)
+    _write_bytes(cmp_dir / "sample.txt.zlib", zlib_bytes)
+
+    def_comp = zlib.compressobj(level=6, method=zlib.DEFLATED, wbits=-15)
+    deflate_bytes = def_comp.compress(sample_bytes) + def_comp.flush()
+    _write_bytes(cmp_dir / "sample.txt.deflate", deflate_bytes)
+
+    br_bytes = _run_cli(["brotli", "-q", "6", "-c"], sample_bytes)
+    _write_bytes(cmp_dir / "sample.txt.br", br_bytes)
+
+    seekable_zst = _build_seekable_zstd(sample_bytes, n_frames=4)
+    _write_bytes(cmp_dir / "sample_seekable.txt.zst", seekable_zst)
+
+    # PAX-format tar with identical 3 entries as archive.tar
+    pax_buf = io.BytesIO()
+    with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r") as src_tf, tarfile.open(
+        fileobj=pax_buf, mode="w", format=tarfile.PAX_FORMAT
+    ) as dst_tf:
+        for member in src_tf.getmembers():
+            extracted = src_tf.extractfile(member)
+            if extracted is not None:
+                _add_tar_bytes(dst_tf, member.name, extracted.read())
+    _write_bytes(cmp_dir / "archive_pax.tar", pax_buf.getvalue())
+
+    _write_bytes(cmp_dir / "archive.tar.bz2", _run_cli(["bzip2", "-6", "-c"], tar_bytes))
+    _write_bytes(cmp_dir / "archive.tar.lz4", _run_cli(["lz4", "-q", "-1", "-c"], tar_bytes))
+
+    # Depth-3 nested archive: nested_depth3.zip -> level1.zip -> level2.tar.gz -> deep/leaf.txt
+    inner_tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=inner_tar_buf, mode="w", format=tarfile.GNU_FORMAT) as tf:
+        _add_tar_bytes(tf, "deep/leaf.txt", b"DEPTH3_NEEDLE innermost leaf inside tar.gz\n")
+    inner_tgz = _run_cli(["gzip", "-n", "-6", "-c"], inner_tar_buf.getvalue())
+
+    lvl1_zip_buf = io.BytesIO()
+    with zipfile.ZipFile(lvl1_zip_buf, mode="w") as zf:
+        _add_zip_bytes(zf, "mid.txt", b"DEPTH2_NEEDLE middle zip entry\n", zipfile.ZIP_DEFLATED)
+        _add_zip_bytes(zf, "level2.tar.gz", inner_tgz, zipfile.ZIP_STORED)
+
+    lvl0_zip_buf = io.BytesIO()
+    with zipfile.ZipFile(lvl0_zip_buf, mode="w") as zf:
+        _add_zip_bytes(zf, "top.txt", b"DEPTH1_NEEDLE top zip entry\n", zipfile.ZIP_DEFLATED)
+        _add_zip_bytes(zf, "level1.zip", lvl1_zip_buf.getvalue(), zipfile.ZIP_STORED)
+    _write_bytes(cmp_dir / "nested_depth3.zip", lvl0_zip_buf.getvalue())
+
+    expected["compressed"].update({
+        "sample.txt.zlib": {"size_bytes": len(zlib_bytes), "decompressed_bytes": len(sample_bytes)},
+        "sample.txt.deflate": {"size_bytes": len(deflate_bytes), "decompressed_bytes": len(sample_bytes)},
+        "sample.txt.br": {"size_bytes": len(br_bytes), "decompressed_bytes": len(sample_bytes)},
+        "sample_seekable.txt.zst": {
+            "size_bytes": len(seekable_zst),
+            "frames": 4,
+            "decompressed_bytes": len(sample_bytes),
+        },
+        "archive_pax.tar": {"entries": 3, "archive_needle_count": 3},
+        "nested_depth3.zip": {
+            "depth": 3,
+            "counts": {"DEPTH1_NEEDLE": 1, "DEPTH2_NEEDLE": 1, "DEPTH3_NEEDLE": 1},
+        },
+    })
+
+    # ------------------------------------------------------------------
+    # 5. Extended Security Fixtures
+    # ------------------------------------------------------------------
+    bomb_plain = b"A" * (10 * 1024 * 1024)
+    bomb_zst = _run_cli(["zstd", "-q", "-19", "-c"], bomb_plain)
+    _write_bytes(sec_dir / "zip_bomb.zst", bomb_zst)
+
+    bomb_zip_buf = io.BytesIO()
+    with zipfile.ZipFile(bomb_zip_buf, mode="w") as zf:
+        _add_zip_bytes(zf, "bomb.txt", bomb_plain, zipfile.ZIP_DEFLATED)
+    bomb_zip = bomb_zip_buf.getvalue()
+    _write_bytes(sec_dir / "zip_bomb.zip", bomb_zip)
+
+    # Hardlink + Windows drive-letter + deep traversal tar
+    hl_buf = io.BytesIO()
+    with tarfile.open(fileobj=hl_buf, mode="w", format=tarfile.GNU_FORMAT) as tf:
+        _add_tar_bytes(tf, "safe/ok.txt", b"SAFE_ENTRY benign hardlink test file\n")
+        _add_tar_bytes(tf, r"C:\Windows\evil.txt", b"EVIL_TRAVERSAL drive letter payload\n")
+        _add_tar_bytes(tf, "dir/../../../escape3.txt", b"EVIL_TRAVERSAL deep parent escape\n")
+        hl = tarfile.TarInfo(name="hardlink_escape")
+        hl.type = tarfile.LNKTYPE
+        hl.linkname = "/etc/passwd"
+        hl.mtime = FIXED_MTIME
+        hl.mode = 0o644
+        hl.uid = 0
+        hl.gid = 0
+        hl.uname = "root"
+        hl.gname = "root"
+        tf.addfile(hl)
+    _write_bytes(sec_dir / "zip_slip_hardlink.tar", hl_buf.getvalue())
+
+    # Corrupt/truncated codecs & archives
+    for src_name, dst_name in [
+        ("sample.txt.xz", "corrupt_truncated.xz"),
+        ("sample.txt.bz2", "corrupt_truncated.bz2"),
+        ("sample.txt.lz4", "corrupt_truncated.lz4"),
+    ]:
+        src_b = (cmp_dir / src_name).read_bytes()
+        cut = bytearray(src_b[: max(64, int(len(src_b) * 0.45))])
+        cut[-5] ^= 0xFF
+        _write_bytes(sec_dir / dst_name, bytes(cut))
+
+    # Corrupt truncated tar (invalid header checksum + truncated mid-entry) and zip (missing EOCD)
+    cut_tar = bytearray(tar_bytes[:700])
+    cut_tar[148:156] = b"99999999"  # corrupt tar header checksum
+    _write_bytes(sec_dir / "corrupt_truncated.tar", bytes(cut_tar))
+
+    zip_raw = (cmp_dir / "archive.zip").read_bytes()
+    cut_zip = bytearray(zip_raw[: max(64, int(len(zip_raw) * 0.40))])
+    cut_zip[-3] ^= 0xFF
+    _write_bytes(sec_dir / "corrupt_truncated.zip", bytes(cut_zip))
+
+    # High-entry-count tar (250 entries) for ArchiveOptions.max_entries testing
+    many_buf = io.BytesIO()
+    n_many = 250
+    with tarfile.open(fileobj=many_buf, mode="w", format=tarfile.GNU_FORMAT) as tf:
+        for i in range(n_many):
+            _add_tar_bytes(tf, f"entries/entry_{i:03d}.txt", f"MANY_ENTRY_NEEDLE item={i:03d}\n".encode("ascii"))
+    _write_bytes(sec_dir / "many_entries.tar", many_buf.getvalue())
+
+    expected["security"].update({
+        "zip_bomb.zst": {
+            "compressed_bytes": len(bomb_zst),
+            "decompressed_bytes": len(bomb_plain),
+            "compression_ratio": round(len(bomb_plain) / len(bomb_zst), 2),
+        },
+        "zip_bomb.zip": {
+            "compressed_bytes": len(bomb_zip),
+            "decompressed_bytes": len(bomb_plain),
+            "compression_ratio": round(len(bomb_plain) / len(bomb_zip), 2),
+        },
+        "zip_slip_hardlink.tar": {"malicious_entries": 2, "hardlink_entries": 1, "safe_entries": 1},
+        "corrupt_truncated.xz": {"size_bytes": (sec_dir / "corrupt_truncated.xz").stat().st_size},
+        "corrupt_truncated.bz2": {"size_bytes": (sec_dir / "corrupt_truncated.bz2").stat().st_size},
+        "corrupt_truncated.lz4": {"size_bytes": (sec_dir / "corrupt_truncated.lz4").stat().st_size},
+        "corrupt_truncated.tar": {"size_bytes": len(cut_tar)},
+        "corrupt_truncated.zip": {"size_bytes": len(cut_zip)},
+        "many_entries.tar": {"entry_count": n_many, "counts": {"MANY_ENTRY_NEEDLE": n_many}},
+    })
+
+    # ------------------------------------------------------------------
+    # 6. Extended Walk Tree (sibling directory, keeping walk_tree/ untouched!)
+    # ------------------------------------------------------------------
+    if wte_dir.exists():
+        shutil.rmtree(wte_dir)
+    wte_dir.mkdir(parents=True, exist_ok=True)
+
+    big_lines = _make_realistic_prose_lines(rng_ext, vocab_pool, 160, "BIG")
+    big_lines[0] = "WALK_EXT_NEEDLE " + big_lines[0]
+    big_text = "\n".join(big_lines) + "\n"
+    assert len(big_text.encode("utf-8")) > 8192
+
+    wte_files: Dict[str, str] = {
+        ".gitignore": "/root_only_ignored.txt\n*.ignored_ext\n*.override_test\n!negated_root.ignored_ext\nignored_subtree/\n",
+        ".ignore": "!unignored_by_dotignore.override_test\n",
+        ".rgignore": "rgignored_ext.txt\n",
+        "root_only_ignored.txt": "Ignored at root only: WALK_EXT_NEEDLE\n",
+        "nested/root_only_ignored.txt": "Visible in nested subdir despite /root_only_ignored.txt: WALK_EXT_NEEDLE\n",
+        "dropped.ignored_ext": "Ignored by *.ignored_ext: WALK_EXT_NEEDLE\n",
+        "negated_root.ignored_ext": "Negated visible via !negated_root.ignored_ext: WALK_EXT_NEEDLE\n",
+        "unignored_by_dotignore.override_test": "Unignored by .ignore overriding .gitignore: WALK_EXT_NEEDLE\n",
+        "rgignored_ext.txt": "Ignored via .rgignore: WALK_EXT_NEEDLE\n",
+        "ignored_subtree/hidden_below.txt": "Inside ignored_subtree/: WALK_EXT_NEEDLE\n",
+        ".hidden_dir/inside_hidden.txt": "Inside hidden directory: WALK_EXT_NEEDLE\n",
+        "deep/a/b/c/d/leaf.txt": "Depth-6 leaf file for max_depth testing: WALK_EXT_NEEDLE\n",
+        "dir with spaces/file name.txt": "Path containing spaces: WALK_EXT_NEEDLE\n",
+        "unicode_文件.txt": "Unicode filename fixture: WALK_EXT_NEEDLE\n",
+        "empty_visible.txt": "",
+        "big_visible.txt": big_text,
+    }
+    for rel, content in wte_files.items():
+        _write_bytes(wte_dir / rel, content.encode("utf-8"))
+
+    # Visible binary file with NUL at offset 16
+    vis_bin = b"WALK_EXT_NEEDLE\n\x00\x01\x02BINARY_AFTER_NUL WALK_EXT_NEEDLE\n"
+    _write_bytes(wte_dir / "visible_binary.bin", vis_bin)
+
+    visible_text_default = [
+        "big_visible.txt",
+        "deep/a/b/c/d/leaf.txt",
+        "dir with spaces/file name.txt",
+        "empty_visible.txt",
+        "negated_root.ignored_ext",
+        "nested/root_only_ignored.txt",
+        "unicode_文件.txt",
+        "unignored_by_dotignore.override_test",
+    ]
+    visible_all_default = sorted(visible_text_default + ["visible_binary.bin"])
+    expected["walk_tree_extended"] = {
+        "visible_default_text_files": visible_text_default,
+        "visible_default_all_files": visible_all_default,
+        "visible_default_all_count": len(visible_all_default),
+        "needle_in_visible_text_files": len(visible_text_default) - 1,  # excludes empty_visible.txt
+        "ignored_files": [
+            "dropped.ignored_ext",
+            "ignored_subtree/hidden_below.txt",
+            "rgignored_ext.txt",
+            "root_only_ignored.txt",
+        ],
+        "hidden_files": [
+            ".gitignore",
+            ".hidden_dir/inside_hidden.txt",
+            ".ignore",
+            ".rgignore",
+        ],
+        "big_visible_size_bytes": len(big_text.encode("utf-8")),
+    }
+
+
 def generate_fixtures(corpus_root: Path) -> Dict:
     fixtures_root = corpus_root / "fixtures"
     if fixtures_root.exists():
@@ -730,6 +1321,7 @@ def generate_fixtures(corpus_root: Path) -> Dict:
     fixtures_root.mkdir(parents=True, exist_ok=True)
 
     rng = random.Random(FIXTURE_SEED)
+    rng_ext = random.Random(FIXTURE_EXT_SEED)
     _, vocab_pool = lexicon.build_english_lexicon()
     expected: Dict = {
         "generator_version": lexicon.GENERATOR_VERSION,
@@ -741,6 +1333,7 @@ def generate_fixtures(corpus_root: Path) -> Dict:
     _build_adversarial(fixtures_root, rng, vocab_pool, expected)
     _build_compressed_and_security(fixtures_root, rng, vocab_pool, expected)
     _build_walk_tree(fixtures_root, expected)
+    _build_extended_fixtures(fixtures_root, rng_ext, vocab_pool, expected)
 
     _write_bytes(
         fixtures_root / "expected_counts.json",

@@ -1,0 +1,1 @@
+Visible in nested subdir despite /root_only_ignored.txt: WALK_EXT_NEEDLE

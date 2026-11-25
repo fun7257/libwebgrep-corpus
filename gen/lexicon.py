@@ -11,7 +11,7 @@ import math
 import random
 from typing import List, Sequence, Tuple
 
-GENERATOR_VERSION = "1.0.0"
+GENERATOR_VERSION = "1.1.0"
 DEFAULT_SEED = 0x5745_4247_5245_5001  # "WEBGREP\x01"
 
 # ---------------------------------------------------------------------------
@@ -1024,6 +1024,28 @@ ZH_GBK_WORDS: Tuple[str, ...] = _filter_gbk_clean(ZH_WORDS)
 JA_GBK_WORDS: Tuple[str, ...] = _filter_gbk_clean(JA_WORDS)
 RU_GBK_WORDS: Tuple[str, ...] = _filter_gbk_clean(RU_WORDS)
 EL_GBK_WORDS: Tuple[str, ...] = _filter_gbk_clean(EL_WORDS)
+
+# Full-Unicode (non-GBK) technical vocabularies for standalone UTF-8 multilingual corpora
+KO_WORDS: Tuple[str, ...] = (
+    "검색", "엔진", "텍스트", "분석", "처리", "병렬", "분산", "시스템",
+    "설계", "구현", "최적화", "압축", "해제", "스트림", "메모리", "캐시",
+    "인덱스", "패턴", "정규식", "자동기", "상태", "전이", "유니코드", "경계",
+    "변환", "검증", "감사", "로그", "통계", "측정", "비교", "벤치마크",
+    "품질", "보안", "파일", "디렉터리", "탐색", "규칙", "무시", "출력",
+    "결과", "일치", "속도", "대역폭", "효율", "지연", "응답", "요청",
+    "서울", "부산", "인천", "대구", "대전", "광주", "데이터", "알고리즘",
+)
+
+AR_WORDS: Tuple[str, ...] = (
+    "بحث", "محرك", "نص", "تحليل", "معالجة", "توازي", "توزيع", "نظام",
+    "تصميم", "تنفيذ", "تحسين", "ضغط", "فك", "تدفق", "ذاكرة", "فهرس",
+    "نمط", "تعبير", "حالة", "حدود", "ترميز", "تحقق", "سجل", "إحصاء",
+    "قياس", "مقارنة", "جودة", "أمان", "ملف", "دليل", "نتيجة", "سرعة",
+)
+
+EMOJI_TOKENS: Tuple[str, ...] = (
+    "🔍", "🚀", "🧪", "⚙️", "🌍", "📊", "🔐", "⚡", "📦", "🧭", "🛡️", "🔥",
+)
 
 # ---------------------------------------------------------------------------
 # Loghub / HTTP / Syslog vocabularies (strictly RFC-5737 / RFC-2606 safe)

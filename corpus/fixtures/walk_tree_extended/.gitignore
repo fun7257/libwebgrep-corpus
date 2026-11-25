@@ -1,0 +1,5 @@
+/root_only_ignored.txt
+*.ignored_ext
+*.override_test
+!negated_root.ignored_ext
+ignored_subtree/
